@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.4.0
+
+- Fix: the tile asks for the cover again when the title, artist or source changes, so a new station shows at once.
+- The picture's place and its icon use the blue of Tessera's card colour BLUE; the icon is opaque.
+- Tile keys are rounded rectangles of a fixed size in Tessera's grey and never shrink; a long name is cut and rolls.
+- Card: a larger title, glass-like keys, and a background that follows the main colour of the cover (best effort).
+
 ## 0.3.0
 
 - Tile in the style of Tessera's media card: the speaker's name, and under it the title (or the source) and the volume.
