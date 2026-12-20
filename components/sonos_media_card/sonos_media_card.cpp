@@ -24,7 +24,7 @@ constexpr uint32_t PAUSE = 1, SEEK = 2, VOLUME_SET = 4, VOLUME_MUTE = 8, PREVIOU
 
 // Codepoints of Tessera's icon set.
 namespace glyph {
-constexpr uint32_t MUSIC = 0xF075A, PLAY = 0xF040A, PAUSE = 0xF03E4, NEXT = 0xF04AD, PREVIOUS = 0xF04AE,
+constexpr uint32_t SPEAKER = 0xF04C3, PLAY = 0xF040A, PAUSE = 0xF03E4, NEXT = 0xF04AD, PREVIOUS = 0xF04AE,
                    VOLUME_UP = 0xF075D, VOLUME_DOWN = 0xF075E, VOLUME_MUTED = 0xF075F, SHUFFLE = 0xF049F,
                    REPEAT = 0xF0456, REPEAT_ONCE = 0xF0458, FAVORITES = 0xF0CB8;
 }
@@ -37,6 +37,7 @@ enum class Role : uint8_t {
 };
 
 enum class Controls : uint8_t { PLAYBACK, VOLUME, NONE };
+enum class Display : uint8_t { STATUS, COVER };
 
 struct Box {
   int x = 0, y = 0, w = 0, h = 0;
@@ -69,7 +70,7 @@ static const char *following_repeat(const std::string &mode) {
 // ---------------------------------------------------------------------------------------------- the player's state
 
 struct Player {
-  std::string state, title, artist, album, source, repeat;
+  std::string name, state, title, artist, album, source, repeat;
   std::vector<std::string> favorites;
   float position = 0, duration = 0, volume = -1;
   uint32_t position_at = 0, features = 0;
@@ -77,6 +78,8 @@ struct Player {
   int shuffle = -1;
 
   void read(JsonObjectConst d) {
+    const char *n = d["name"] | "";
+    if (n[0]) name = n;
     if (d["state"].isNull()) return;
     state = d["state"] | "";
     JsonObjectConst a = d["attributes"].as<JsonObjectConst>();
@@ -90,8 +93,8 @@ struct Player {
       favorites.clear();
       for (JsonVariantConst v : list) {
         if (favorites.size() >= MAX_FAVORITES) break;
-        const char *name = v | "";
-        if (name[0]) favorites.emplace_back(name);
+        const char *item = v | "";
+        if (item[0]) favorites.emplace_back(item);
       }
     }
     position = a["media_position"] | 0.0f;
@@ -134,14 +137,25 @@ static std::string byline(const Player &p, Font face) {
   return out;
 }
 
-// The tile's second line: 0 automatic, 1 artist, 2 album, 3 volume.
-static std::string second_line(const Player &p, int mode, Font face) {
+static std::string volume_text(const Player &p) {
+  return p.volume >= 0 ? std::to_string(static_cast<int>(p.volume * 100.0f + 0.5f)) + "%" : "";
+}
+
+// The tile's second line: 0 automatic, 1 artist, 2 album, 3 volume. Automatic is "title · volume" on a name-and-status
+// tile (a source stands in for a missing title) and "artist · album" next to a cover.
+static std::string second_text(const Player &p, int mode, Font face, bool status_style) {
   switch (mode) {
     case 1: return p.artist;
     case 2: return p.album;
-    case 3: return p.volume >= 0 ? std::to_string(static_cast<int>(p.volume * 100.0f + 0.5f)) + "%" : "";
-    default: return byline(p, face);
+    case 3: return volume_text(p);
+    default: break;
   }
+  if (!status_style) return byline(p, face);
+  const std::string head = !p.title.empty() ? p.title : p.source;
+  const std::string vol = volume_text(p);
+  if (head.empty()) return vol;
+  if (vol.empty()) return head;
+  return head + (ui::covers(" \xC2\xB7 ", face) ? " \xC2\xB7 " : ", ") + vol;
 }
 
 // What a key does. Play, shuffle, repeat, mute and the volume bar are wishes: Tessera shows them at once and the
@@ -176,19 +190,20 @@ static void perform(const std::string &entity, const Player &p, Role role) {
 
 // -------------------------------------------------------------------------------------------------- small widgets
 
-// A round key with an icon. Build it first, then face(), move() and show().
+// A key with an icon: round, or (square = true) a square with rounded corners. Build it first, then face(), move()
+// and show().
 struct Pad {
   Role role = Role::NONE;
   lv_obj_t *disc = nullptr, *mark = nullptr;
   int x = 0, y = 0, d = 0;
-  bool on = false;
+  bool on = false, square = false;
 
-  void build(lv_obj_t *parent) {
+  void build(lv_obj_t *parent, bool square_shape = false) {
+    square = square_shape;
     disc = ui::block(parent, theme::BUTTON);
     lv_obj_remove_flag(disc, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_remove_flag(disc, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_set_style_pad_all(disc, 0, 0);
-    lv_obj_set_style_radius(disc, LV_RADIUS_CIRCLE, 0);
     mark = ui::label(disc, Font::ICON_SMALL, theme::INK);
     lv_obj_set_style_text_align(mark, LV_TEXT_ALIGN_CENTER, 0);
     show(false);
@@ -212,6 +227,7 @@ struct Pad {
     d = size;
     lv_obj_set_size(disc, d, d);
     lv_obj_set_pos(disc, x, y);
+    lv_obj_set_style_radius(disc, square ? std::max(ui::px(6), d / 4) : LV_RADIUS_CIRCLE, 0);
     const int ih = ui::line_height(Font::ICON_SMALL);
     lv_obj_set_width(mark, d);
     lv_obj_set_height(mark, ih);
@@ -287,17 +303,18 @@ struct Meter {
   }
 };
 
-// The cover's place: a soft block with a record mark, and over it the picture.
+// The cover's place: a blue block with a speaker icon, and over it the picture once there is one.
 struct Art {
   lv_obj_t *block = nullptr, *mark = nullptr, *picture = nullptr;
 
   void build(lv_obj_t *parent, const std::string &entity) {
     block = ui::block(parent, theme::TRACK);
+    ui::set_fill(block, Tone::ACCENT, theme::TRACK);
     lv_obj_remove_flag(block, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_remove_flag(block, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_set_style_pad_all(block, 0, 0);
-    mark = ui::label(block, Font::ICON, theme::MUTED);
-    ui::set_text(mark, ui::icon(glyph::MUSIC));
+    mark = ui::label(block, Font::ICON, theme::ON_ACCENT);
+    ui::set_text(mark, ui::icon(glyph::SPEAKER));
     lv_obj_set_style_text_align(mark, LV_TEXT_ALIGN_CENTER, 0);
     if (ui::pictures()) {
       picture = ui::picture(parent, tessera::Placeholder::NONE);
@@ -323,8 +340,8 @@ struct Art {
   }
 
   void restyle() {
-    ui::set_fill(block, Tone::NORMAL, theme::TRACK);
-    ui::set_color(mark, theme::MUTED);
+    ui::set_fill(block, Tone::ACCENT, theme::TRACK);
+    ui::set_color(mark, theme::ON_ACCENT);
   }
 };
 
@@ -339,6 +356,9 @@ class SonosTile : public tessera::Tile {
     h_ = c.height;
     slot_ = c.tile;
     entity_ = c.entity ? c.entity : "";
+    custom_name_ = c.name ? c.name : "";
+    const std::string display = c.options["display"] | "name_status";
+    display_ = display == "cover" ? Display::COVER : Display::STATUS;
     const std::string controls = c.options["controls"] | "playback";
     controls_ = controls == "volume" ? Controls::VOLUME : controls == "none" ? Controls::NONE : Controls::PLAYBACK;
     const std::string second = c.options["second_line"] | "auto";
@@ -364,7 +384,7 @@ class SonosTile : public tessera::Tile {
                            vol ? Role::VOLUME_UP : Role::NEXT};
     for (int i = 0; i < 3; ++i) {
       pads_[i].role = roles[i];
-      pads_[i].build(c.parent);
+      pads_[i].build(c.parent, true);
     }
     arrange();
     ui::marquee(title_, roll_title_);
@@ -404,6 +424,8 @@ class SonosTile : public tessera::Tile {
   }
 
  private:
+  std::string display_name() const { return !custom_name_.empty() ? custom_name_ : player_.name; }
+
   void arrange() {
     const int lt = ui::line_height(title_face_), la = ui::line_height(artist_face_);
     const int block_h = lt + ui::px(2) + la;
@@ -411,6 +433,7 @@ class SonosTile : public tessera::Tile {
     const bool want_keys = controls_ != Controls::NONE;
     const int bar_h = ui::px(4);
     keys_on_ = bar_on_ = false;
+    pad_use_[0] = pad_use_[1] = pad_use_[2] = true;
 
     if (cover_only_) {
       art_box_ = {0, 0, w_, h_};
@@ -424,12 +447,12 @@ class SonosTile : public tessera::Tile {
       art_box_ = {pad_, (h_ - d) / 2, d, d};
       const int tx = art_box_.right() + 2 * gap_;
       const int tw = std::max(1, w_ - tx - pad_);
-      const int kd_below = std::min(ui::mm(10), (tw - 2 * gap_) / 3);
-      const int kd_side = std::min(ui::mm(10), h_ - 2 * pad_);
-      const int side_row = 3 * kd_side + 2 * gap_;
       lv_obj_set_style_text_align(title_, LV_TEXT_ALIGN_LEFT, 0);
       note_box_ = {tx, (h_ - 2 * body_h) / 2, tw, 2 * body_h};
-      if (want_keys && kd_below >= ui::mm(7) && h_ - 2 * pad_ >= block_h + 2 * gap_ + kd_below + bar_h) {
+      const int kd_below = std::min(ui::mm(10), (tw - 2 * gap_) / 3);
+      const bool below = want_keys && kd_below >= ui::mm(7) && h_ - 2 * pad_ >= block_h + 2 * gap_ + kd_below + bar_h;
+      if (below) {
+        // A tall tile: the keys under the words, with the bar between.
         key_d_ = kd_below;
         title_box_ = {tx, pad_, tw, lt};
         artist_box_ = {tx, pad_ + lt + ui::px(2), tw, la};
@@ -437,14 +460,24 @@ class SonosTile : public tessera::Tile {
         keys_y_ = h_ - pad_ - key_d_;
         bar_box_ = {tx, keys_y_ - gap_ - bar_h, tw, bar_h};
         keys_on_ = bar_on_ = true;
-      } else if (want_keys && kd_side >= ui::mm(6) && tw - side_row - gap_ >= ui::mm(30)) {
-        key_d_ = kd_side;
-        const int text_w = tw - side_row - gap_;
+      } else if (want_keys) {
+        // A low tile: the keys always stand beside the words, smaller where the room is short.
+        int kd = std::min(h_ - 2 * pad_, std::max(ui::mm(5), std::min(ui::mm(9), (h_ - 2 * pad_) * 60 / 100)));
+        const int text_min = ui::mm(14);
+        int n = 3;
+        if (tw - (3 * kd + 2 * gap_) - gap_ < text_min) {
+          kd = std::max(ui::mm(5), (tw - text_min - 3 * gap_) / 3);
+          if (tw - (3 * kd + 2 * gap_) - gap_ < text_min) n = 1;
+        }
+        key_d_ = kd;
+        if (n == 1) pad_use_[0] = pad_use_[2] = false;
+        const int rw = n * kd + (n - 1) * gap_;
+        const int text_w = std::max(1, tw - rw - gap_);
         const int top = (h_ - block_h) / 2;
         title_box_ = {tx, top, text_w, lt};
         artist_box_ = {tx, top + lt + ui::px(2), text_w, la};
-        keys_x_ = w_ - pad_ - side_row;
-        keys_y_ = (h_ - key_d_) / 2;
+        keys_x_ = w_ - pad_ - rw;
+        keys_y_ = (h_ - kd) / 2;
         keys_on_ = true;
       } else {
         const int top = (h_ - block_h) / 2;
@@ -482,47 +515,77 @@ class SonosTile : public tessera::Tile {
     lv_obj_set_size(note_, std::max(1, note_box_.w), std::max(1, note_box_.h));
     lv_obj_set_pos(note_, note_box_.x, note_box_.y);
     if (bar_on_) meter_.place(bar_box_);
-    if (keys_on_)
-      for (int i = 0; i < 3; ++i) pads_[i].move(keys_x_ + i * (key_d_ + gap_), keys_y_, key_d_);
+    if (keys_on_) {
+      int slot = 0;
+      for (int i = 0; i < 3; ++i) {
+        if (!pad_use_[i]) continue;
+        pads_[i].move(keys_x_ + slot * (key_d_ + gap_), keys_y_, key_d_);
+        ++slot;
+      }
+    }
   }
 
   void refresh() {
     const std::string note = idle_note(owner_, entity_, player_);
     const bool live = note.empty();
-    ui::set_text(note_, note);
-    ui::set_text(title_, live ? player_.title : "");
-    ui::set_text(artist_, live ? second_line(player_, second_, artist_face_) : "");
-    reveal(note_, !live);
-    reveal(title_, live && !(cover_only_ && cover_shown_));
-    reveal(artist_, live && !cover_only_);
+    const bool usable = !entity_.empty() && player_.state != "unavailable" && player_.state != "unknown";
+    const bool status = display_ == Display::STATUS;
+
+    std::string first, second;
+    bool note_on = false;
+    if (cover_only_) {
+      first = status ? display_name() : (live ? player_.title : "");
+      if (first.empty() && live) first = player_.title;
+      note_on = !live;
+    } else if (status) {
+      // The speaker's name, and under it what it does.
+      first = display_name();
+      second = live ? second_text(player_, second_, artist_face_, true) : note;
+      if (first.empty()) {
+        first = second;
+        second.clear();
+      }
+    } else {
+      first = live ? player_.title : "";
+      second = live ? second_text(player_, second_, artist_face_, false) : "";
+      note_on = !live;
+    }
+    ui::set_text(note_, note_on ? note : "");
+    reveal(note_, note_on);
+    ui::set_text(title_, first);
+    ui::set_text(artist_, second);
+    reveal(title_, !first.empty() && !(cover_only_ && cover_shown_));
+    reveal(artist_, !second.empty() && !cover_only_);
 
     bar_shown_ = live && bar_on_ && player_.duration > 0;
     meter_.show(bar_shown_);
     if (bar_shown_) meter_.set(player_.now() / player_.duration);
 
-    const bool keys = live && keys_on_;
+    const bool keys = keys_on_ && usable;
     const bool vol = player_.has(feature::VOLUME_STEP | feature::VOLUME_SET);
-    for (auto &pad : pads_) {
+    for (int i = 0; i < 3; ++i) {
+      Pad &pad = pads_[i];
+      const bool use = keys && pad_use_[i];
       switch (pad.role) {
         case Role::PREVIOUS:
           pad.face(glyph::PREVIOUS, theme::BUTTON, theme::INK);
-          pad.show(keys && player_.may(feature::PREVIOUS));
+          pad.show(use && player_.may(feature::PREVIOUS));
           break;
         case Role::NEXT:
           pad.face(glyph::NEXT, theme::BUTTON, theme::INK);
-          pad.show(keys && player_.may(feature::NEXT));
+          pad.show(use && player_.may(feature::NEXT));
           break;
         case Role::VOLUME_DOWN:
           pad.face(player_.muted ? glyph::VOLUME_MUTED : glyph::VOLUME_DOWN, theme::BUTTON, theme::INK);
-          pad.show(keys && vol);
+          pad.show(use && vol);
           break;
         case Role::VOLUME_UP:
           pad.face(glyph::VOLUME_UP, theme::BUTTON, theme::INK);
-          pad.show(keys && vol);
+          pad.show(use && vol);
           break;
         default:
-          pad.face(player_.running() ? glyph::PAUSE : glyph::PLAY, theme::ACCENT, theme::ON_ACCENT);
-          pad.show(keys && player_.may(feature::PAUSE | feature::PLAY));
+          pad.face(player_.running() ? glyph::PAUSE : glyph::PLAY, theme::BUTTON, theme::INK);
+          pad.show(use && player_.may(feature::PAUSE | feature::PLAY));
           break;
       }
     }
@@ -533,13 +596,15 @@ class SonosTile : public tessera::Tile {
   Art art_;
   Meter meter_;
   Pad pads_[3];
-  std::string entity_;
+  std::string entity_, custom_name_;
   Box art_box_, title_box_, artist_box_, note_box_, bar_box_;
   int w_ = 0, h_ = 0, slot_ = -1, pad_ = 0, gap_ = 0, key_d_ = 0, keys_x_ = 0, keys_y_ = 0, second_ = 0;
   Controls controls_ = Controls::PLAYBACK;
+  Display display_ = Display::STATUS;
   Font title_face_ = Font::TITLE, artist_face_ = Font::BODY;
   bool cover_only_ = false, wide_ = false, keys_on_ = false, bar_on_ = false, bar_shown_ = false;
   bool cover_shown_ = false, roll_title_ = true, roll_second_ = true;
+  bool pad_use_[3] = {true, true, true};
   lv_obj_t *title_ = nullptr, *artist_ = nullptr, *note_ = nullptr;
 };
 

@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.3.0
+
+- Tile in the style of Tessera's media card: the speaker's name, and under it the title (or the source) and the volume.
+- The keys are rounded squares, smaller, and always stand beside the words, also on a 2x1 tile.
+- Without a cover the picture's place is blue with a speaker icon, on the tile and on the card.
+- New option Display: name and status, or album cover.
+- The second line "automatic" is title · volume; next to a cover it stays artist · album.
+
 ## 0.2.0
 
 - Tile: the keys stand beside the words on a low tile, with the words centred next to the cover; on a taller tile they
