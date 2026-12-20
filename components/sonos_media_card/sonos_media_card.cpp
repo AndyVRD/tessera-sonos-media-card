@@ -503,7 +503,8 @@ struct Ground {
     const int sw = lv_obj_get_width(glass), sh = lv_obj_get_height(glass);
     const int gap = ui::px(6);
     lv_obj_set_pos(block, -room.x1, -gap);
-    lv_obj_set_size(block, sw, std::max(h, sh - room.y1 + gap));
+    const int ground_h = std::max<int>(h, static_cast<int>(sh - room.y1 + gap));
+    lv_obj_set_size(block, sw, ground_h);
     clear();
   }
 
