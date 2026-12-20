@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.4.1
+
+- Card: the ground follows the cover's colour in a muted, darker tone and is a little see-through, like Tessera's own
+  card, and it covers the whole glass: the sides, the foot and the strip under the top bar.
+
 ## 0.4.0
 
 - Fix: the tile asks for the cover again when the title, artist or source changes, so a new station shows at once.

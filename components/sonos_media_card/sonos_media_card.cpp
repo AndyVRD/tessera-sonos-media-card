@@ -382,8 +382,9 @@ struct Art {
 
 // ----------------------------------------------------------------------------------- the colour of the card's ground
 
-// The main colour of the picture a place shows, darkened: read from the picture the screen holds, best effort. False
-// when the picture cannot be read (another widget, another pixel format): the card then keeps its own ground.
+// The main colour of the picture a place shows, muted and darkened like Tessera's own media card: read from the picture
+// the screen holds, best effort. False when the picture cannot be read (another widget, another pixel format): the card
+// then keeps its own ground.
 static bool cover_ground(lv_obj_t *place, lv_color_t &out) {
 #if LV_USE_IMAGE
   if (!place) return false;
@@ -467,8 +468,12 @@ static bool cover_ground(lv_obj_t *place, lv_color_t &out) {
   for (int i = 0; i < 64; ++i)
     if (count[i] >= 8 && (best < 0 || count[i] > count[best])) best = i;
   if (best < 0) return false;
-  const int r = sr[best] / count[best] * 55 / 100, g = sg[best] / count[best] * 55 / 100,
-            b = sb[best] / count[best] * 55 / 100;
+  int r = sr[best] / count[best], g = sg[best] / count[best], b = sb[best] / count[best];
+  // Muted and darker: pull the colour towards its grey, then take 70 % of it.
+  const int lum = (r * 3 + g * 6 + b) / 10;
+  r = (r * 60 + lum * 40) / 100 * 70 / 100;
+  g = (g * 60 + lum * 40) / 100 * 70 / 100;
+  b = (b * 60 + lum * 40) / 100 * 70 / 100;
   out = lv_color_make(r, g, b);
   return true;
 #else
@@ -478,25 +483,34 @@ static bool cover_ground(lv_obj_t *place, lv_color_t &out) {
 #endif
 }
 
-// A block behind everything in the card's room that takes the cover's colour; the dark look only.
+// A block behind everything in the card that takes the cover's colour over the whole glass: the room's sides and foot
+// and the strip under the top bar. It is a little see-through, so the screen shows through as on Tessera's own card.
 struct Ground {
   lv_obj_t *block = nullptr;
 
-  void build(lv_obj_t *parent, int w, int h) {
+  void build(lv_obj_t *parent, int, int h) {
     block = ui::block(parent, theme::TRACK);
     lv_obj_remove_flag(block, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_remove_flag(block, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_set_style_pad_all(block, 0, 0);
     lv_obj_set_style_radius(block, 0, 0);
-    lv_obj_set_size(block, w, h);
-    lv_obj_set_pos(block, 0, 0);
+    // Let it reach past the room, to the edges of the glass.
+    lv_obj_add_flag(parent, LV_OBJ_FLAG_OVERFLOW_VISIBLE);
+    lv_obj_update_layout(parent);
+    lv_area_t room;
+    lv_obj_get_content_coords(parent, &room);
+    lv_obj_t *glass = lv_obj_get_screen(parent);
+    const int sw = lv_obj_get_width(glass), sh = lv_obj_get_height(glass);
+    const int gap = ui::px(6);
+    lv_obj_set_pos(block, -room.x1, -gap);
+    lv_obj_set_size(block, sw, std::max(h, sh - room.y1 + gap));
     clear();
   }
 
   void set(lv_color_t c) {
     if (lv_color_brightness(ui::color(theme::PAGE)) > 140) return clear();
     lv_obj_set_style_bg_color(block, c, 0);
-    lv_obj_set_style_bg_opa(block, LV_OPA_COVER, 0);
+    lv_obj_set_style_bg_opa(block, LV_OPA_80, 0);
   }
 
   void clear() { lv_obj_set_style_bg_opa(block, LV_OPA_TRANSP, 0); }

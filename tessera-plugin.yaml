@@ -1,7 +1,7 @@
 # Sonos Media Card: a Tessera tile and card for a Sonos (or any Home Assistant media player): cover, title and artist,
 # transport keys, seek bar, volume, shuffle and repeat, and a list of the player's favourites (radio stations).
 id: sonos_media_card
-version: 0.4.0
+version: 0.4.1
 api: "0.31"
 icon: music
 maintainer: AndyVRD
