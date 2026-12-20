@@ -1,0 +1,45 @@
+# Sonos Media Card: a Tessera tile and card for a Sonos (or any Home Assistant media player): cover, title and artist,
+# transport keys, seek bar, volume, shuffle and repeat, and a list of the player's favourites (radio stations).
+id: sonos_media_card
+version: 0.1.0
+api: "0.31"
+icon: music
+maintainer: Andy
+license: MIT
+stage: beta
+topics: [media]
+requires:
+  esphome: 2026.6.2
+boards: any
+flash_kb: 14
+
+permissions:
+  home_assistant_actions:
+    - media_player.media_play_pause
+    - media_player.media_previous_track
+    - media_player.media_next_track
+    - media_player.media_seek
+    - media_player.volume_set
+    - media_player.volume_up
+    - media_player.volume_down
+    - media_player.volume_mute
+    - media_player.shuffle_set
+    - media_player.repeat_set
+    - media_player.select_source
+
+tiles:
+  - id: player
+    name: tile_name
+    icon: music
+    sizes: { min: 1x1, max: 4x4 }
+    memory: 4000
+    pictures: 1
+    domains: [media_player]
+    attributes: [media_title, media_artist, media_album_name, media_position, media_duration,
+                 media_position_updated_at, volume_level, is_volume_muted, supported_features,
+                 shuffle, repeat, source, source_list]
+    example: tile_example
+    preview: { title: "{media_title}", value: "{media_artist}" }
+
+cards:
+  - { id: player, name: card_name, wide: true, pictures: 1 }

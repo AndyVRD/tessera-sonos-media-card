@@ -1,0 +1,19 @@
+{
+  "_meta": {
+    "name": "Nederlands"
+  },
+  "screen": {
+    "choose": "Kies een speler",
+    "unavailable": "Niet beschikbaar",
+    "off": "Uit",
+    "nothing": "Er speelt niets",
+    "favorites": "Favorieten"
+  },
+  "app": {
+    "name": "Sonos Media Card",
+    "summary": "De cover, titel en artiest van een Sonos of elke mediaspeler, met toetsen, een zoekbalk en een lijst met favorieten.",
+    "tile_name": "Sonos Media Card",
+    "tile_example": "De cover, titel en toetsen van de speler",
+    "card_name": "Sonos Media Card"
+  }
+}

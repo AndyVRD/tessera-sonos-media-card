@@ -1,0 +1,41 @@
+# What tools/preview.py shows: a Sonos playing, one with nothing on, and a tile before a player is chosen.
+tiles:
+  - tile: player
+    name: Living room
+    entity: media_player.living_room
+
+  - tile: player
+    name: Nothing playing
+    entity: media_player.bedroom
+    sizes: [1x1, 2x1, 2x2]
+
+  - tile: player
+    name: Choose a player
+    sizes: [1x1, 2x1, 3x2]
+
+states:
+  media_player.living_room:
+    state: playing
+    attributes:
+      media_title: Blinding Lights
+      media_artist: The Weeknd
+      media_album_name: After Hours
+      media_position: 42
+      media_duration: 200
+      media_position_updated_at: "{epoch}"
+      volume_level: 0.42
+      is_volume_muted: false
+      shuffle: false
+      repeat: "off"
+      source: Studio Brussel
+      source_list: ["Radio 1", "Studio Brussel", "MNM", "Qmusic"]
+      supported_features: 314431
+  media_player.bedroom:
+    state: idle
+    attributes:
+      volume_level: 0.2
+      is_volume_muted: false
+      supported_features: 314431
+
+cards:
+  - { card: player, entity: media_player.living_room }

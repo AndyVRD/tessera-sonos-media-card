@@ -1,0 +1,857 @@
+#include "sonos_media_card.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace esphome::sonos_media_card {
+
+static const char *const TAG = "sonos_media_card";
+
+using tessera::Font;
+using tessera::Tone;
+using tessera::Wish;
+namespace ui = tessera::ui;
+
+// Home Assistant's MediaPlayerEntityFeature bits.
+namespace feature {
+constexpr uint32_t PAUSE = 1, SEEK = 2, VOLUME_SET = 4, VOLUME_MUTE = 8, PREVIOUS = 16, NEXT = 32,
+                   VOLUME_STEP = 1024, PLAY = 16384, SHUFFLE_SET = 32768, REPEAT_SET = 262144;
+}
+
+// Codepoints of Tessera's icon set.
+namespace glyph {
+constexpr uint32_t MUSIC = 0xF075A, PLAY = 0xF040A, PAUSE = 0xF03E4, NEXT = 0xF04AD, PREVIOUS = 0xF04AE,
+                   VOLUME_UP = 0xF075D, VOLUME_DOWN = 0xF075E, VOLUME_MUTED = 0xF075F, SHUFFLE = 0xF049F,
+                   REPEAT = 0xF0456, REPEAT_ONCE = 0xF0458, FAVORITES = 0xF0CB8;
+}
+
+constexpr size_t MAX_FAVORITES = 40;
+constexpr uint32_t SEEK_HOLD_MS = 6000;
+
+enum class Role : uint8_t {
+  SHUFFLE, PREVIOUS, PLAY, NEXT, REPEAT, VOLUME_DOWN, VOLUME_UP, FAVORITES, NONE
+};
+
+struct Box {
+  int x = 0, y = 0, w = 0, h = 0;
+  int right() const { return x + w; }
+  int bottom() const { return y + h; }
+};
+
+static void reveal(lv_obj_t *o, bool on) {
+  if (!o) return;
+  if (on) lv_obj_remove_flag(o, LV_OBJ_FLAG_HIDDEN);
+  else lv_obj_add_flag(o, LV_OBJ_FLAG_HIDDEN);
+}
+
+static std::string clock_text(float seconds) {
+  if (!(seconds > 0)) return "0:00";
+  const long total = static_cast<long>(seconds);
+  const long h = total / 3600, m = (total / 60) % 60, s = total % 60;
+  char out[16];
+  if (h > 0) std::snprintf(out, sizeof(out), "%ld:%02ld:%02ld", h, m, s);
+  else std::snprintf(out, sizeof(out), "%ld:%02ld", m, s);
+  return out;
+}
+
+static const char *following_repeat(const std::string &mode) {
+  if (mode == "off") return "all";
+  if (mode == "all") return "one";
+  return "off";
+}
+
+// ---------------------------------------------------------------------------------------------- the player's state
+
+struct Player {
+  std::string state, title, artist, album, source, repeat;
+  std::vector<std::string> favorites;
+  float position = 0, duration = 0, volume = -1;
+  uint32_t position_at = 0, features = 0;
+  bool muted = false;
+  int shuffle = -1;
+
+  void read(JsonObjectConst d) {
+    if (d["state"].isNull()) return;
+    state = d["state"] | "";
+    JsonObjectConst a = d["attributes"].as<JsonObjectConst>();
+    title = a["media_title"] | "";
+    artist = a["media_artist"] | "";
+    album = a["media_album_name"] | "";
+    source = a["source"] | "";
+    repeat = a["repeat"] | "";
+    JsonArrayConst list = a["source_list"].as<JsonArrayConst>();
+    if (!list.isNull()) {
+      favorites.clear();
+      for (JsonVariantConst v : list) {
+        if (favorites.size() >= MAX_FAVORITES) break;
+        const char *name = v | "";
+        if (name[0]) favorites.emplace_back(name);
+      }
+    }
+    position = a["media_position"] | 0.0f;
+    duration = a["media_duration"] | 0.0f;
+    position_at = a["media_position_updated_at"] | 0u;
+    volume = a["volume_level"].isNull() ? -1.0f : (a["volume_level"] | 0.0f);
+    muted = a["is_volume_muted"] | false;
+    shuffle = a["shuffle"].isNull() ? -1 : ((a["shuffle"] | false) ? 1 : 0);
+    features = a["supported_features"] | 0u;
+  }
+
+  bool running() const { return state == "playing" || state == "buffering"; }
+  bool has_track() const { return !title.empty() || duration > 0; }
+  bool has(uint32_t bits) const { return (features & bits) != 0; }
+  bool may(uint32_t bits) const { return features == 0 || has(bits); }
+
+  float now() const {
+    if (!running() || duration <= 0 || position_at == 0) return position;
+    const uint32_t t = tessera::epoch();
+    if (t < position_at) return position;
+    return std::min(position + static_cast<float>(t - position_at), duration);
+  }
+};
+
+// What the tile and the card say instead of a title when there is nothing to show.
+static std::string idle_note(const SonosMediaCard *owner, const std::string &entity, const Player &p) {
+  if (entity.empty()) return owner->text("choose");
+  if (p.state == "unavailable" || p.state == "unknown") return owner->text("unavailable");
+  if (p.state == "off") return owner->text("off");
+  if (!p.has_track()) return owner->text("nothing");
+  return "";
+}
+
+static std::string byline(const Player &p, Font face) {
+  std::string out = p.artist;
+  if (!p.album.empty() && p.album != p.artist) {
+    if (!out.empty()) out += ui::covers(" \xC2\xB7 ", face) ? " \xC2\xB7 " : ", ";
+    out += p.album;
+  }
+  return out;
+}
+
+// What a key does. Play, shuffle, repeat, mute and the volume bar are wishes: Tessera shows them at once and the
+// player's answer confirms them.
+static void perform(const std::string &entity, const Player &p, Role role) {
+  if (entity.empty()) return;
+  switch (role) {
+    case Role::PREVIOUS:
+      tessera::action("media_player.media_previous_track", entity);
+      break;
+    case Role::NEXT:
+      tessera::action("media_player.media_next_track", entity);
+      break;
+    case Role::PLAY:
+      tessera::wish(entity, Wish::PLAYING, p.running() ? "0" : "1");
+      break;
+    case Role::SHUFFLE:
+      tessera::wish(entity, Wish::SHUFFLE, p.shuffle == 1 ? "0" : "1");
+      break;
+    case Role::REPEAT:
+      tessera::wish(entity, Wish::REPEAT, following_repeat(p.repeat));
+      break;
+    case Role::VOLUME_DOWN:
+    case Role::VOLUME_UP:
+      if (p.muted) tessera::wish(entity, Wish::MUTED, "0");
+      else tessera::action(role == Role::VOLUME_UP ? "media_player.volume_up" : "media_player.volume_down", entity);
+      break;
+    default:
+      break;
+  }
+}
+
+// -------------------------------------------------------------------------------------------------- small widgets
+
+// A round key with an icon. Build it first, then face(), move() and show().
+struct Pad {
+  Role role = Role::NONE;
+  lv_obj_t *disc = nullptr, *mark = nullptr;
+  int x = 0, y = 0, d = 0;
+  bool on = false;
+
+  void build(lv_obj_t *parent) {
+    disc = ui::block(parent, theme::BUTTON);
+    lv_obj_remove_flag(disc, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_remove_flag(disc, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_style_pad_all(disc, 0, 0);
+    lv_obj_set_style_radius(disc, LV_RADIUS_CIRCLE, 0);
+    mark = ui::label(disc, Font::ICON_SMALL, theme::INK);
+    lv_obj_set_style_text_align(mark, LV_TEXT_ALIGN_CENTER, 0);
+    show(false);
+  }
+
+  void show(bool v) {
+    on = v;
+    reveal(disc, v);
+  }
+
+  void face(uint32_t codepoint, theme::Role fill, theme::Role ink, bool bare = false) {
+    ui::set_text(mark, ui::icon(codepoint));
+    ui::set_fill(disc, Tone::NORMAL, fill);
+    ui::set_color(mark, ink);
+    lv_obj_set_style_bg_opa(disc, bare ? LV_OPA_TRANSP : LV_OPA_COVER, 0);
+  }
+
+  void move(int px, int py, int size) {
+    x = px;
+    y = py;
+    d = size;
+    lv_obj_set_size(disc, d, d);
+    lv_obj_set_pos(disc, x, y);
+    const int ih = ui::line_height(Font::ICON_SMALL);
+    lv_obj_set_width(mark, d);
+    lv_obj_set_height(mark, ih);
+    lv_obj_set_pos(mark, 0, (d - ih) / 2);
+  }
+
+  bool hit(const tessera::Point &p) const { return on && p.x >= x && p.x < x + d && p.y >= y && p.y < y + d; }
+};
+
+// A thin bar that fills from the left.
+struct Meter {
+  lv_obj_t *rail = nullptr, *fill = nullptr;
+  int w = 0, h = 0;
+  float shown = -1.0f;
+
+  void build(lv_obj_t *parent) {
+    rail = ui::block(parent, theme::TRACK);
+    lv_obj_remove_flag(rail, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_remove_flag(rail, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_style_pad_all(rail, 0, 0);
+    fill = ui::block(rail, theme::ACCENT);
+    lv_obj_remove_flag(fill, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_remove_flag(fill, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_style_pad_all(fill, 0, 0);
+    lv_obj_set_pos(fill, 0, 0);
+    show(false);
+  }
+
+  void show(bool v) { reveal(rail, v); }
+
+  void place(const Box &b) {
+    w = std::max(1, b.w);
+    h = std::max(1, b.h);
+    lv_obj_set_size(rail, w, h);
+    lv_obj_set_pos(rail, b.x, b.y);
+    lv_obj_set_style_radius(rail, h / 2, 0);
+    lv_obj_set_style_radius(fill, h / 2, 0);
+    shown = -1.0f;
+    set(0.0f);
+  }
+
+  void set(float fraction) {
+    const float f = std::max(0.0f, std::min(1.0f, fraction));
+    if (f == shown) return;
+    shown = f;
+    lv_obj_set_size(fill, std::max(0, std::min(w, static_cast<int>(w * f + 0.5f))), h);
+  }
+
+  void tone(Tone t) { ui::set_fill(fill, t, theme::ACCENT); }
+
+  void restyle() {
+    ui::set_fill(rail, Tone::NORMAL, theme::TRACK);
+    ui::set_fill(fill, Tone::NORMAL, theme::ACCENT);
+  }
+};
+
+// The cover's place: a soft block with a record mark, and over it the picture.
+struct Art {
+  lv_obj_t *block = nullptr, *mark = nullptr, *picture = nullptr;
+
+  void build(lv_obj_t *parent, const std::string &entity) {
+    block = ui::block(parent, theme::TRACK);
+    lv_obj_remove_flag(block, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_remove_flag(block, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_style_pad_all(block, 0, 0);
+    mark = ui::label(block, Font::ICON, theme::MUTED);
+    ui::set_text(mark, ui::icon(glyph::MUSIC));
+    lv_obj_set_style_text_align(mark, LV_TEXT_ALIGN_CENTER, 0);
+    if (ui::pictures()) {
+      picture = ui::picture(parent, tessera::Placeholder::NONE);
+      if (!entity.empty()) ui::set_picture(picture, "cover:" + entity, tessera::Fit::COVER);
+    }
+  }
+
+  void place(const Box &b) {
+    lv_obj_set_size(block, b.w, b.h);
+    lv_obj_set_pos(block, b.x, b.y);
+    const int ih = ui::line_height(Font::ICON);
+    lv_obj_set_size(mark, b.w, ih);
+    lv_obj_set_pos(mark, 0, (b.h - ih) / 2);
+    if (picture) {
+      lv_obj_set_size(picture, b.w, b.h);
+      lv_obj_set_pos(picture, b.x, b.y);
+    }
+  }
+
+  void restyle() {
+    ui::set_fill(block, Tone::NORMAL, theme::TRACK);
+    ui::set_color(mark, theme::MUTED);
+  }
+};
+
+// ------------------------------------------------------------------------------------------------------- the tile
+
+class SonosTile : public tessera::Tile {
+ public:
+  explicit SonosTile(SonosMediaCard *owner) : owner_(owner) {}
+
+  void create(const tessera::TileContext &c) override {
+    w_ = c.width;
+    h_ = c.height;
+    slot_ = c.tile;
+    entity_ = c.entity ? c.entity : "";
+    cover_only_ = c.columns == 1 && c.rows == 1;
+    wide_ = !cover_only_ && w_ >= h_ * 5 / 4;
+    pad_ = ui::px(8);
+    gap_ = ui::px(6);
+    title_face_ = cover_only_ ? Font::BODY_LARGE : (wide_ && w_ > ui::mm(70)) ? Font::HEADLINE : Font::TITLE;
+    artist_face_ = (wide_ && w_ > ui::mm(70)) ? Font::BODY_LARGE : Font::BODY;
+
+    art_.build(c.parent, entity_);
+    title_ = ui::label(c.parent, title_face_, theme::INK);
+    artist_ = ui::label(c.parent, artist_face_, theme::INK_SOFT);
+    note_ = ui::text(c.parent, Font::BODY, theme::MUTED);
+    lv_obj_set_style_text_align(note_, LV_TEXT_ALIGN_CENTER, 0);
+    meter_.build(c.parent);
+    const Role roles[3] = {Role::PREVIOUS, Role::PLAY, Role::NEXT};
+    for (int i = 0; i < 3; ++i) {
+      pads_[i].role = roles[i];
+      pads_[i].build(c.parent);
+    }
+    arrange();
+    refresh();
+  }
+
+  void on_state(JsonObjectConst data) override {
+    player_.read(data);
+    refresh();
+  }
+
+  void on_tick(uint32_t) override {
+    if (bar_shown_ && player_.duration > 0) meter_.set(player_.now() / player_.duration);
+  }
+
+  void on_theme() override {
+    art_.restyle();
+    ui::set_color(title_, theme::INK);
+    ui::set_color(artist_, theme::INK_SOFT);
+    ui::set_color(note_, theme::MUTED);
+    meter_.restyle();
+    refresh();
+  }
+
+  void on_picture(lv_obj_t *place, tessera::PictureState state) override {
+    if (place != art_.picture) return;
+    cover_shown_ = state == tessera::PictureState::SHOWN;
+    refresh();
+  }
+
+  void on_tap() override {
+    const tessera::Point p = tessera::tap_point();
+    for (auto &pad : pads_)
+      if (pad.hit(p)) return perform(entity_, player_, pad.role);
+    if (!entity_.empty()) tessera::open_card(owner_->plugin_id(), "player", entity_, slot_);
+  }
+
+ private:
+  void arrange() {
+    const int lt = ui::line_height(title_face_), la = ui::line_height(artist_face_);
+    if (cover_only_) {
+      art_box_ = {0, 0, w_, h_};
+      title_box_ = {pad_, h_ - pad_ - lt, w_ - 2 * pad_, lt};
+      artist_box_ = {};
+      note_box_ = {pad_, (h_ - 2 * ui::line_height(Font::BODY)) / 2, w_ - 2 * pad_, 2 * ui::line_height(Font::BODY)};
+      keys_on_ = bar_on_ = false;
+      lv_obj_set_style_text_align(title_, LV_TEXT_ALIGN_CENTER, 0);
+    } else {
+      int text_x, text_w, top;
+      if (wide_) {
+        const int d = std::max(ui::mm(8), std::min(h_ - 2 * pad_, w_ * 40 / 100));
+        art_box_ = {pad_, (h_ - d) / 2, d, d};
+        text_x = art_box_.right() + 2 * gap_;
+        text_w = w_ - text_x - pad_;
+        top = pad_;
+      } else {
+        const int d = std::max(ui::mm(8), std::min(w_ - 2 * pad_, h_ * 45 / 100));
+        art_box_ = {(w_ - d) / 2, pad_, d, d};
+        text_x = pad_;
+        text_w = w_ - 2 * pad_;
+        top = art_box_.bottom() + gap_;
+      }
+      title_box_ = {text_x, top, text_w, lt};
+      artist_box_ = {text_x, top + lt + ui::px(2), text_w, la};
+      note_box_ = {text_x, top, text_w, 2 * ui::line_height(Font::BODY)};
+      lv_obj_set_style_text_align(title_, LV_TEXT_ALIGN_LEFT, 0);
+
+      const int below = artist_box_.bottom() + gap_, bottom = h_ - pad_;
+      const int bar_h = ui::px(4);
+      key_d_ = std::min(ui::mm(10), (text_w - 2 * gap_) / 3);
+      keys_on_ = key_d_ >= ui::mm(7) && bottom - below >= key_d_ + gap_ + bar_h;
+      if (keys_on_) {
+        const int row_w = 3 * key_d_ + 2 * gap_;
+        keys_x_ = text_x + (text_w - row_w) / 2;
+        keys_y_ = bottom - key_d_;
+        bar_box_ = {text_x, keys_y_ - gap_ - bar_h, text_w, bar_h};
+        bar_on_ = true;
+      } else {
+        bar_box_ = {text_x, bottom - bar_h, text_w, bar_h};
+        bar_on_ = bottom - below >= bar_h;
+      }
+    }
+    art_.place(art_box_);
+    lv_obj_set_width(title_, title_box_.w);
+    lv_obj_set_pos(title_, title_box_.x, title_box_.y);
+    lv_obj_set_width(artist_, std::max(1, artist_box_.w));
+    lv_obj_set_pos(artist_, artist_box_.x, artist_box_.y);
+    lv_obj_set_size(note_, note_box_.w, note_box_.h);
+    lv_obj_set_pos(note_, note_box_.x, note_box_.y);
+    if (bar_on_) meter_.place(bar_box_);
+    if (keys_on_)
+      for (int i = 0; i < 3; ++i) pads_[i].move(keys_x_ + i * (key_d_ + gap_), keys_y_, key_d_);
+  }
+
+  void refresh() {
+    const std::string note = idle_note(owner_, entity_, player_);
+    const bool live = note.empty();
+    ui::set_text(note_, note);
+    ui::set_text(title_, live ? player_.title : "");
+    ui::set_text(artist_, live ? byline(player_, artist_face_) : "");
+    reveal(note_, !live);
+    reveal(title_, live && !(cover_only_ && cover_shown_));
+    reveal(artist_, live && !cover_only_);
+
+    bar_shown_ = live && bar_on_ && player_.duration > 0;
+    meter_.show(bar_shown_);
+    if (bar_shown_) meter_.set(player_.now() / player_.duration);
+
+    const bool keys = live && keys_on_;
+    pads_[0].face(glyph::PREVIOUS, theme::BUTTON, theme::INK);
+    pads_[0].show(keys && player_.may(feature::PREVIOUS));
+    pads_[1].face(player_.running() ? glyph::PAUSE : glyph::PLAY, theme::ACCENT, theme::ON_ACCENT);
+    pads_[1].show(keys && player_.may(feature::PAUSE | feature::PLAY));
+    pads_[2].face(glyph::NEXT, theme::BUTTON, theme::INK);
+    pads_[2].show(keys && player_.may(feature::NEXT));
+  }
+
+  SonosMediaCard *owner_;
+  Player player_;
+  Art art_;
+  Meter meter_;
+  Pad pads_[3];
+  std::string entity_;
+  Box art_box_, title_box_, artist_box_, note_box_, bar_box_;
+  int w_ = 0, h_ = 0, slot_ = -1, pad_ = 0, gap_ = 0, key_d_ = 0, keys_x_ = 0, keys_y_ = 0;
+  Font title_face_ = Font::TITLE, artist_face_ = Font::BODY;
+  bool cover_only_ = false, wide_ = false, keys_on_ = false, bar_on_ = false, bar_shown_ = false;
+  bool cover_shown_ = false;
+  lv_obj_t *title_ = nullptr, *artist_ = nullptr, *note_ = nullptr;
+};
+
+// ------------------------------------------------------------------------------------------- the favourites list
+
+// A popup over the card: the player's favourites, one row each; a tap plays that favourite.
+class FavoritesList : public tessera::Popup {
+ public:
+  FavoritesList(SonosMediaCard *owner, std::string entity, std::vector<std::string> names, std::string active)
+      : owner_(owner), entity_(std::move(entity)), names_(std::move(names)), active_(std::move(active)) {}
+
+  void open(const tessera::PopupContext &c) override {
+    w_ = c.width;
+    head_ = c.key;
+    gap_ = ui::px(6);
+    inset_ = ui::px(10);
+
+    const char *words = owner_->text("favorites");
+    heading_ = ui::label(c.parent, Font::TITLE, theme::INK);
+    ui::set_text(heading_, words[0] ? words : "Favorites");
+    lv_obj_set_width(heading_, std::max(1, c.width - c.corner));
+    lv_obj_set_pos(heading_, 0, (head_ - ui::line_height(Font::TITLE)) / 2);
+
+    row_h_ = std::max(ui::mm(9), ui::line_height(Font::BODY_LARGE) + 2 * gap_);
+    first_y_ = head_ + gap_;
+    const int n = static_cast<int>(names_.size());
+    int room = c.height - first_y_;
+    const bool all_fit = n * row_h_ + (n - 1) * gap_ <= room;
+    if (!all_fit) room -= head_ + gap_;
+    per_page_ = std::max(1, std::min(n, (room + gap_) / (row_h_ + gap_)));
+    pages_ = std::max(1, (n + per_page_ - 1) / per_page_);
+    paged_ = !all_fit;
+    nav_y_ = first_y_ + per_page_ * (row_h_ + gap_);
+    for (int i = 0; i < n; ++i)
+      if (names_[i] == active_) page_ = i / per_page_;
+
+    for (int i = 0; i < per_page_; ++i) {
+      Row r;
+      r.box = ui::block(c.parent, theme::BUTTON);
+      lv_obj_remove_flag(r.box, LV_OBJ_FLAG_CLICKABLE);
+      lv_obj_remove_flag(r.box, LV_OBJ_FLAG_SCROLLABLE);
+      lv_obj_set_style_pad_all(r.box, 0, 0);
+      lv_obj_set_size(r.box, w_, row_h_);
+      lv_obj_set_pos(r.box, 0, first_y_ + i * (row_h_ + gap_));
+      r.text = ui::label(r.box, Font::BODY_LARGE, theme::INK);
+      lv_obj_set_width(r.text, std::max(1, w_ - 2 * inset_));
+      lv_obj_set_pos(r.text, inset_, (row_h_ - ui::line_height(Font::BODY_LARGE)) / 2);
+      rows_.push_back(r);
+    }
+    if (paged_) {
+      back_.role = Role::PREVIOUS;
+      forward_.role = Role::NEXT;
+      back_.build(c.parent);
+      forward_.build(c.parent);
+      counter_ = ui::label(c.parent, Font::BODY, theme::MUTED);
+      lv_obj_set_style_text_align(counter_, LV_TEXT_ALIGN_CENTER, 0);
+      lv_obj_set_width(counter_, std::max(1, w_ - 2 * head_));
+      lv_obj_set_pos(counter_, head_, nav_y_ + (head_ - ui::line_height(Font::BODY)) / 2);
+    }
+    paint();
+  }
+
+  void on_theme() override {
+    ui::set_color(heading_, theme::INK);
+    if (counter_) ui::set_color(counter_, theme::MUTED);
+    paint();
+  }
+
+  void on_tap() override {
+    const tessera::Point p = tessera::tap_point();
+    if (paged_) {
+      if (back_.hit(p)) {
+        page_ = (page_ + pages_ - 1) % pages_;
+        return paint();
+      }
+      if (forward_.hit(p)) {
+        page_ = (page_ + 1) % pages_;
+        return paint();
+      }
+    }
+    for (int i = 0; i < per_page_; ++i) {
+      const int y = first_y_ + i * (row_h_ + gap_);
+      const int index = page_ * per_page_ + i;
+      if (index < static_cast<int>(names_.size()) && p.x >= 0 && p.x < w_ && p.y >= y && p.y < y + row_h_)
+        return choose(index);
+    }
+  }
+
+ private:
+  struct Row {
+    lv_obj_t *box = nullptr, *text = nullptr;
+  };
+
+  void paint() {
+    const int n = static_cast<int>(names_.size());
+    for (int i = 0; i < per_page_; ++i) {
+      const int index = page_ * per_page_ + i;
+      const bool used = index < n;
+      reveal(rows_[i].box, used);
+      if (!used) continue;
+      const bool current = names_[index] == active_;
+      ui::set_fill(rows_[i].box, Tone::NORMAL, current ? theme::ACCENT : theme::BUTTON);
+      ui::set_text(rows_[i].text, names_[index]);
+      ui::set_color(rows_[i].text, current ? theme::ON_ACCENT : theme::INK);
+    }
+    if (paged_) {
+      back_.face(glyph::PREVIOUS, theme::BUTTON, theme::INK);
+      back_.move(0, nav_y_, head_);
+      back_.show(true);
+      forward_.face(glyph::NEXT, theme::BUTTON, theme::INK);
+      forward_.move(w_ - head_, nav_y_, head_);
+      forward_.show(true);
+      char text[16];
+      std::snprintf(text, sizeof(text), "%d/%d", page_ + 1, pages_);
+      ui::set_text(counter_, text);
+    }
+  }
+
+  void choose(int index) {
+    JsonDocument d;
+    d["source"] = names_[index];
+    tessera::action("media_player.select_source", entity_, d);
+    tessera::close_popup(owner_);
+  }
+
+  SonosMediaCard *owner_;
+  std::string entity_;
+  std::vector<std::string> names_;
+  std::string active_;
+  std::vector<Row> rows_;
+  Pad back_, forward_;
+  lv_obj_t *heading_ = nullptr, *counter_ = nullptr;
+  int w_ = 0, head_ = 0, gap_ = 0, inset_ = 0, row_h_ = 0, first_y_ = 0, nav_y_ = 0;
+  int per_page_ = 1, pages_ = 1, page_ = 0;
+  bool paged_ = false;
+};
+
+// ------------------------------------------------------------------------------------------------------- the card
+
+class SonosCard : public tessera::Card {
+ public:
+  explicit SonosCard(SonosMediaCard *owner) : owner_(owner) {}
+
+  void open(const tessera::CardContext &c) override {
+    w_ = c.width;
+    h_ = c.height;
+    entity_ = c.entity ? c.entity : "";
+
+    // Everything that is made is made first; the layout below only places it.
+    for (int i = 0; i < 8; ++i) {
+      pads_[i].role = static_cast<Role>(i);
+      pads_[i].build(c.parent);
+    }
+    progress_.build(c.parent);
+    volume_.build(c.parent);
+    art_.build(c.parent, entity_);
+
+    const int pad = ui::px(14), gap = ui::px(10);
+    const int key = ui::mm(11), play = ui::mm(14), mini = ui::mm(8), vkey = ui::mm(10);
+    const int bar_h = ui::px(6);
+    title_face_ = w_ >= ui::mm(110) ? Font::HEADLINE : Font::TITLE;
+    const int th = ui::line_height(title_face_), ah = ui::line_height(Font::BODY_LARGE),
+              bh = ui::line_height(Font::BODY);
+    const int times_h = std::max(bh, bar_h);
+    const int col_h = th + ah + gap + times_h + gap + play;
+    const int col_max = ui::mm(100);
+    const bool landscape = w_ > h_ * 5 / 4;
+    vkey_ = vkey;
+    vol_row_y_ = h_ - pad - vkey;
+    const int top = pad, bottom = vol_row_y_ - gap;
+
+    int col_x, col_y, col_w;
+    if (landscape) {
+      const int d = std::max(ui::mm(20), std::min(bottom - top, w_ * 38 / 100));
+      col_w = std::max(1, std::min(w_ - 2 * pad - d - 2 * gap, col_max));
+      const int left = (w_ - (d + 2 * gap + col_w)) / 2;
+      art_box_ = {left, top + std::max(0, (bottom - top - d) / 2), d, d};
+      col_x = art_box_.right() + 2 * gap;
+      col_y = top + std::max(0, (bottom - top - col_h) / 2);
+    } else {
+      col_w = std::min(w_ - 2 * pad, col_max);
+      col_x = (w_ - col_w) / 2;
+      int d = std::min(w_ - 2 * pad, ui::mm(90));
+      d = std::max(ui::mm(14), std::min(d, bottom - top - gap - col_h));
+      art_box_ = {(w_ - d) / 2, top, d, d};
+      col_y = art_box_.bottom() + gap;
+    }
+    title_box_ = {col_x, col_y, col_w, th};
+    artist_box_ = {col_x, col_y + th, col_w, ah};
+    note_box_ = {col_x, col_y, col_w, 2 * bh};
+
+    const int row_y = artist_box_.bottom() + gap;
+    const int tw = ui::text_width("0:00:00", Font::BODY);
+    times_on_ = col_w - 2 * (tw + gap) >= ui::mm(20);
+    elapsed_box_ = {col_x, row_y, tw, bh};
+    total_box_ = {col_x + col_w - tw, row_y, tw, bh};
+    const int bar_y = row_y + (times_h - bar_h) / 2;
+    bar_box_ = times_on_ ? Box{col_x + tw + gap, bar_y, col_w - 2 * (tw + gap), bar_h}
+                         : Box{col_x, bar_y, col_w, bar_h};
+
+    // The transport row: shuffle and repeat at the ends where there is room for them.
+    const int keys_y = row_y + times_h + gap;
+    const int full = mini + key + play + key + mini + 4 * gap;
+    sides_ = col_w >= full;
+    const int row_w = sides_ ? full : key + play + key + 2 * gap;
+    int x = col_x + (col_w - row_w) / 2;
+    auto put = [&](Role role, int d) {
+      pads_[static_cast<int>(role)].move(x, keys_y + (play - d) / 2, d);
+      x += d + gap;
+    };
+    if (sides_) put(Role::SHUFFLE, mini);
+    put(Role::PREVIOUS, key);
+    put(Role::PLAY, play);
+    put(Role::NEXT, key);
+    if (sides_) put(Role::REPEAT, mini);
+
+    // The volume row on the foot: down, the bar, up, and the favourites key at the right end.
+    const int vol_w = std::min(w_ - 2 * pad, ui::mm(130));
+    const int vx = (w_ - vol_w) / 2;
+    pads_[static_cast<int>(Role::VOLUME_DOWN)].move(vx, vol_row_y_, vkey);
+    pads_[static_cast<int>(Role::VOLUME_UP)].move(vx + vol_w - 2 * vkey - gap, vol_row_y_, vkey);
+    pads_[static_cast<int>(Role::FAVORITES)].move(vx + vol_w - vkey, vol_row_y_, vkey);
+    const int mx = vx + vkey + gap;
+    vol_box_ = {mx, vol_row_y_ + (vkey - bar_h) / 2, std::max(1, vx + vol_w - 2 * vkey - 2 * gap - mx), bar_h};
+
+    art_.place(art_box_);
+    progress_.place(bar_box_);
+    volume_.place(vol_box_);
+
+    const lv_text_align_t align = landscape ? LV_TEXT_ALIGN_LEFT : LV_TEXT_ALIGN_CENTER;
+    title_ = ui::label(c.parent, title_face_, theme::INK);
+    lv_obj_set_width(title_, title_box_.w);
+    lv_obj_set_pos(title_, title_box_.x, title_box_.y);
+    lv_obj_set_style_text_align(title_, align, 0);
+    ui::marquee(title_);
+    artist_ = ui::label(c.parent, Font::BODY_LARGE, theme::INK_SOFT);
+    lv_obj_set_width(artist_, artist_box_.w);
+    lv_obj_set_pos(artist_, artist_box_.x, artist_box_.y);
+    lv_obj_set_style_text_align(artist_, align, 0);
+    ui::marquee(artist_);
+    note_ = ui::text(c.parent, Font::BODY, theme::MUTED);
+    lv_obj_set_size(note_, note_box_.w, note_box_.h);
+    lv_obj_set_pos(note_, note_box_.x, note_box_.y);
+    lv_obj_set_style_text_align(note_, LV_TEXT_ALIGN_CENTER, 0);
+
+    elapsed_ = ui::label(c.parent, Font::BODY, theme::MUTED);
+    lv_obj_set_width(elapsed_, tw);
+    lv_obj_set_pos(elapsed_, elapsed_box_.x, elapsed_box_.y);
+    total_ = ui::label(c.parent, Font::BODY, theme::MUTED);
+    lv_obj_set_width(total_, tw);
+    lv_obj_set_pos(total_, total_box_.x, total_box_.y);
+    lv_obj_set_style_text_align(total_, LV_TEXT_ALIGN_RIGHT, 0);
+    reveal(elapsed_, false);
+    reveal(total_, false);
+
+    refresh();
+  }
+
+  void on_state(JsonObjectConst data) override {
+    const std::string before = player_.title;
+    player_.read(data);
+    if (seeking_ && (player_.title != before || std::fabs(player_.position - seek_to_) <= 3.0f)) seeking_ = false;
+    refresh();
+  }
+
+  void on_tick(uint32_t) override {
+    if (seeking_ && esphome::millis() >= seek_until_) seeking_ = false;
+    paint_progress();
+  }
+
+  void on_theme() override {
+    art_.restyle();
+    ui::set_color(title_, theme::INK);
+    ui::set_color(artist_, theme::INK_SOFT);
+    ui::set_color(note_, theme::MUTED);
+    ui::set_color(elapsed_, theme::MUTED);
+    ui::set_color(total_, theme::MUTED);
+    progress_.restyle();
+    volume_.restyle();
+    refresh();
+  }
+
+  void on_tap() override {
+    const tessera::Point p = tessera::tap_point();
+    for (auto &pad : pads_) {
+      if (!pad.hit(p)) continue;
+      if (pad.role == Role::FAVORITES) return open_favorites();
+      return perform(entity_, player_, pad.role);
+    }
+    const int slop = ui::mm(4);
+    if (progress_shown_ && p.x >= bar_box_.x && p.x <= bar_box_.right() && p.y >= bar_box_.y - slop &&
+        p.y <= bar_box_.bottom() + slop)
+      return seek((p.x - bar_box_.x) / static_cast<float>(std::max(1, bar_box_.w)));
+    if (volume_shown_ && p.x >= vol_box_.x && p.x <= vol_box_.right() && p.y >= vol_row_y_ - slop &&
+        p.y <= vol_row_y_ + vkey_ + slop)
+      return set_volume((p.x - vol_box_.x) / static_cast<float>(std::max(1, vol_box_.w)));
+  }
+
+ private:
+  void refresh() {
+    const std::string note = idle_note(owner_, entity_, player_);
+    live_ = note.empty();
+    ui::set_text(note_, note);
+    ui::set_text(title_, live_ ? player_.title : "");
+    ui::set_text(artist_, live_ ? byline(player_, Font::BODY_LARGE) : "");
+    reveal(note_, !live_);
+    reveal(title_, live_ && !player_.title.empty());
+    reveal(artist_, live_);
+
+    const bool volume_known = live_ && player_.volume >= 0 && player_.has(feature::VOLUME_STEP | feature::VOLUME_SET);
+    auto pad = [&](Role r) -> Pad & { return pads_[static_cast<int>(r)]; };
+    pad(Role::PREVIOUS).face(glyph::PREVIOUS, theme::BUTTON, theme::INK);
+    pad(Role::PREVIOUS).show(live_ && player_.may(feature::PREVIOUS));
+    pad(Role::PLAY).face(player_.running() ? glyph::PAUSE : glyph::PLAY, theme::ACCENT, theme::ON_ACCENT);
+    pad(Role::PLAY).show(live_ && player_.may(feature::PAUSE | feature::PLAY));
+    pad(Role::NEXT).face(glyph::NEXT, theme::BUTTON, theme::INK);
+    pad(Role::NEXT).show(live_ && player_.may(feature::NEXT));
+    pad(Role::SHUFFLE).face(glyph::SHUFFLE, theme::BUTTON, player_.shuffle == 1 ? theme::ACCENT : theme::MUTED, true);
+    pad(Role::SHUFFLE).show(live_ && sides_ && player_.shuffle >= 0 && player_.has(feature::SHUFFLE_SET));
+    const bool repeating = !player_.repeat.empty() && player_.repeat != "off";
+    pad(Role::REPEAT).face(player_.repeat == "one" ? glyph::REPEAT_ONCE : glyph::REPEAT, theme::BUTTON,
+                           repeating ? theme::ACCENT : theme::MUTED, true);
+    pad(Role::REPEAT).show(live_ && sides_ && !player_.repeat.empty() && player_.has(feature::REPEAT_SET));
+    pad(Role::VOLUME_DOWN).face(player_.muted ? glyph::VOLUME_MUTED : glyph::VOLUME_DOWN, theme::BUTTON, theme::INK);
+    pad(Role::VOLUME_DOWN).show(volume_known);
+    pad(Role::VOLUME_UP).face(glyph::VOLUME_UP, theme::BUTTON, theme::INK);
+    pad(Role::VOLUME_UP).show(volume_known);
+    pad(Role::FAVORITES).face(glyph::FAVORITES, theme::BUTTON, theme::INK);
+    pad(Role::FAVORITES).show(live_ && !player_.favorites.empty());
+
+    volume_shown_ = live_ && player_.volume >= 0 && player_.has(feature::VOLUME_SET);
+    volume_.show(volume_shown_);
+    if (volume_shown_) {
+      volume_.set(player_.volume);
+      volume_.tone(player_.muted ? Tone::BUSY : Tone::NORMAL);
+    }
+    progress_shown_ = live_ && player_.duration > 0;
+    progress_.show(progress_shown_);
+    reveal(elapsed_, progress_shown_ && times_on_);
+    reveal(total_, progress_shown_ && times_on_);
+    paint_progress();
+  }
+
+  float position() const { return seeking_ ? seek_to_ : player_.now(); }
+
+  void paint_progress() {
+    if (!progress_shown_) return;
+    const float pos = position();
+    progress_.set(player_.duration > 0 ? pos / player_.duration : 0.0f);
+    if (times_on_) {
+      ui::set_text(elapsed_, clock_text(pos));
+      ui::set_text(total_, clock_text(player_.duration));
+    }
+  }
+
+  void seek(float fraction) {
+    if (entity_.empty() || !(player_.duration > 0) || !player_.has(feature::SEEK)) return;
+    seek_to_ = std::max(0.0f, std::min(1.0f, fraction)) * player_.duration;
+    seeking_ = true;
+    seek_until_ = esphome::millis() + SEEK_HOLD_MS;
+    JsonDocument d;
+    d["seek_position"] = seek_to_;
+    tessera::action("media_player.media_seek", entity_, d);
+    paint_progress();
+  }
+
+  void set_volume(float fraction) {
+    if (entity_.empty() || !player_.has(feature::VOLUME_SET)) return;
+    const float f = std::max(0.0f, std::min(1.0f, fraction));
+    tessera::wish(entity_, Wish::VOLUME, std::to_string(static_cast<int>(f * 100.0f + 0.5f)));
+  }
+
+  void open_favorites() {
+    if (player_.favorites.empty()) return;
+    SonosMediaCard *owner = owner_;
+    const std::string entity = entity_, active = player_.source;
+    const std::vector<std::string> names = player_.favorites;
+    tessera::show_popup(
+        owner_, [owner, entity, names, active]() { return new FavoritesList(owner, entity, names, active); },
+        tessera::PopupWidth::WIDE);
+  }
+
+  SonosMediaCard *owner_;
+  Player player_;
+  Art art_;
+  Meter progress_, volume_;
+  Pad pads_[8];
+  std::string entity_;
+  Box art_box_, title_box_, artist_box_, note_box_, bar_box_, elapsed_box_, total_box_, vol_box_;
+  int w_ = 0, h_ = 0, vol_row_y_ = 0, vkey_ = 0;
+  Font title_face_ = Font::TITLE;
+  bool sides_ = false, times_on_ = true, live_ = false, progress_shown_ = false, volume_shown_ = false;
+  bool seeking_ = false;
+  float seek_to_ = 0;
+  uint32_t seek_until_ = 0;
+  lv_obj_t *title_ = nullptr, *artist_ = nullptr, *note_ = nullptr, *elapsed_ = nullptr, *total_ = nullptr;
+};
+
+// ---------------------------------------------------------------------------------------------------- the plugin
+
+void SonosMediaCard::setup() {
+  add_tile("player", [this]() { return new SonosTile(this); });
+  add_card("player", [this]() { return new SonosCard(this); }, true);
+}
+
+void SonosMediaCard::dump_config() { ESP_LOGCONFIG(TAG, "Sonos Media Card"); }
+
+}  // namespace esphome::sonos_media_card

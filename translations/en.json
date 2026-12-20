@@ -1,0 +1,19 @@
+{
+  "_meta": {
+    "name": "English"
+  },
+  "screen": {
+    "choose": "Choose a player",
+    "unavailable": "Unavailable",
+    "off": "Off",
+    "nothing": "Nothing playing",
+    "favorites": "Favorites"
+  },
+  "app": {
+    "name": "Sonos Media Card",
+    "summary": "The cover, title and artist of a Sonos or any media player, with keys, a seek bar and a favourites list.",
+    "tile_name": "Sonos Media Card",
+    "tile_example": "The cover, title and keys of the player",
+    "card_name": "Sonos Media Card"
+  }
+}
