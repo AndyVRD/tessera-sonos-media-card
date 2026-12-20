@@ -7,13 +7,26 @@
     "unavailable": "Niet beschikbaar",
     "off": "Uit",
     "nothing": "Er speelt niets",
-    "favorites": "Favorieten"
+    "favorites": "Favorieten",
+    "live": "Live"
   },
   "app": {
     "name": "Sonos Media Card",
     "summary": "De cover, titel en artiest van een Sonos of elke mediaspeler, met toetsen, een zoekbalk en een lijst met favorieten.",
     "tile_name": "Sonos Media Card",
     "tile_example": "De cover, titel en toetsen van de speler",
-    "card_name": "Sonos Media Card"
+    "card_name": "Sonos Media Card",
+    "controls": "Directe bediening op de tegel",
+    "controls_hint": "De drie toetsen op de tegel.",
+    "controls_playback": "Vorige, play/pauze, volgende",
+    "controls_volume": "Volume omlaag, play/pauze, volume omhoog",
+    "controls_none": "Geen",
+    "second_line": "Tweede regel",
+    "second_auto": "Automatisch (artiest · album)",
+    "second_artist": "Artiest",
+    "second_album": "Album",
+    "second_volume": "Volume",
+    "roll_title": "Lange titel laten rollen",
+    "roll_second": "Lange tweede regel laten rollen"
   }
 }

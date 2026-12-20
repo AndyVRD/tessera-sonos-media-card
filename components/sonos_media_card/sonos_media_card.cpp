@@ -36,6 +36,8 @@ enum class Role : uint8_t {
   SHUFFLE, PREVIOUS, PLAY, NEXT, REPEAT, VOLUME_DOWN, VOLUME_UP, FAVORITES, NONE
 };
 
+enum class Controls : uint8_t { PLAYBACK, VOLUME, NONE };
+
 struct Box {
   int x = 0, y = 0, w = 0, h = 0;
   int right() const { return x + w; }
@@ -132,6 +134,16 @@ static std::string byline(const Player &p, Font face) {
   return out;
 }
 
+// The tile's second line: 0 automatic, 1 artist, 2 album, 3 volume.
+static std::string second_line(const Player &p, int mode, Font face) {
+  switch (mode) {
+    case 1: return p.artist;
+    case 2: return p.album;
+    case 3: return p.volume >= 0 ? std::to_string(static_cast<int>(p.volume * 100.0f + 0.5f)) + "%" : "";
+    default: return byline(p, face);
+  }
+}
+
 // What a key does. Play, shuffle, repeat, mute and the volume bar are wishes: Tessera shows them at once and the
 // player's answer confirms them.
 static void perform(const std::string &entity, const Player &p, Role role) {
@@ -209,13 +221,14 @@ struct Pad {
   bool hit(const tessera::Point &p) const { return on && p.x >= x && p.x < x + d && p.y >= y && p.y < y + d; }
 };
 
-// A thin bar that fills from the left.
+// A bar that fills from the left, with an optional round knob on the end of the fill.
 struct Meter {
-  lv_obj_t *rail = nullptr, *fill = nullptr;
-  int w = 0, h = 0;
+  lv_obj_t *rail = nullptr, *fill = nullptr, *knob = nullptr;
+  theme::Role knob_role = theme::INK;
+  int x = 0, y = 0, w = 0, h = 0, kd = 0;
   float shown = -1.0f;
 
-  void build(lv_obj_t *parent) {
+  void build(lv_obj_t *parent, int knob_d = 0, theme::Role role = theme::INK) {
     rail = ui::block(parent, theme::TRACK);
     lv_obj_remove_flag(rail, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_remove_flag(rail, LV_OBJ_FLAG_SCROLLABLE);
@@ -225,16 +238,31 @@ struct Meter {
     lv_obj_remove_flag(fill, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_set_style_pad_all(fill, 0, 0);
     lv_obj_set_pos(fill, 0, 0);
+    if (knob_d > 0) {
+      kd = knob_d;
+      knob_role = role;
+      knob = ui::block(parent, role);
+      lv_obj_remove_flag(knob, LV_OBJ_FLAG_CLICKABLE);
+      lv_obj_remove_flag(knob, LV_OBJ_FLAG_SCROLLABLE);
+      lv_obj_set_style_pad_all(knob, 0, 0);
+      lv_obj_set_style_radius(knob, LV_RADIUS_CIRCLE, 0);
+      lv_obj_set_size(knob, kd, kd);
+    }
     show(false);
   }
 
-  void show(bool v) { reveal(rail, v); }
+  void show(bool v, bool with_knob = true) {
+    reveal(rail, v);
+    reveal(knob, v && with_knob);
+  }
 
   void place(const Box &b) {
+    x = b.x;
+    y = b.y;
     w = std::max(1, b.w);
     h = std::max(1, b.h);
     lv_obj_set_size(rail, w, h);
-    lv_obj_set_pos(rail, b.x, b.y);
+    lv_obj_set_pos(rail, x, y);
     lv_obj_set_style_radius(rail, h / 2, 0);
     lv_obj_set_style_radius(fill, h / 2, 0);
     shown = -1.0f;
@@ -245,7 +273,9 @@ struct Meter {
     const float f = std::max(0.0f, std::min(1.0f, fraction));
     if (f == shown) return;
     shown = f;
-    lv_obj_set_size(fill, std::max(0, std::min(w, static_cast<int>(w * f + 0.5f))), h);
+    const int fw = std::max(0, std::min(w, static_cast<int>(w * f + 0.5f)));
+    lv_obj_set_size(fill, fw, h);
+    if (knob) lv_obj_set_pos(knob, x + fw - kd / 2, y + h / 2 - kd / 2);
   }
 
   void tone(Tone t) { ui::set_fill(fill, t, theme::ACCENT); }
@@ -253,6 +283,7 @@ struct Meter {
   void restyle() {
     ui::set_fill(rail, Tone::NORMAL, theme::TRACK);
     ui::set_fill(fill, Tone::NORMAL, theme::ACCENT);
+    if (knob) ui::set_fill(knob, Tone::NORMAL, knob_role);
   }
 };
 
@@ -286,6 +317,11 @@ struct Art {
     }
   }
 
+  void hide() {
+    reveal(block, false);
+    reveal(picture, false);
+  }
+
   void restyle() {
     ui::set_fill(block, Tone::NORMAL, theme::TRACK);
     ui::set_color(mark, theme::MUTED);
@@ -303,6 +339,13 @@ class SonosTile : public tessera::Tile {
     h_ = c.height;
     slot_ = c.tile;
     entity_ = c.entity ? c.entity : "";
+    const std::string controls = c.options["controls"] | "playback";
+    controls_ = controls == "volume" ? Controls::VOLUME : controls == "none" ? Controls::NONE : Controls::PLAYBACK;
+    const std::string second = c.options["second_line"] | "auto";
+    second_ = second == "artist" ? 1 : second == "album" ? 2 : second == "volume" ? 3 : 0;
+    roll_title_ = c.options["roll_title"] | true;
+    roll_second_ = c.options["roll_second"] | true;
+
     cover_only_ = c.columns == 1 && c.rows == 1;
     wide_ = !cover_only_ && w_ >= h_ * 5 / 4;
     pad_ = ui::px(8);
@@ -316,12 +359,16 @@ class SonosTile : public tessera::Tile {
     note_ = ui::text(c.parent, Font::BODY, theme::MUTED);
     lv_obj_set_style_text_align(note_, LV_TEXT_ALIGN_CENTER, 0);
     meter_.build(c.parent);
-    const Role roles[3] = {Role::PREVIOUS, Role::PLAY, Role::NEXT};
+    const bool vol = controls_ == Controls::VOLUME;
+    const Role roles[3] = {vol ? Role::VOLUME_DOWN : Role::PREVIOUS, Role::PLAY,
+                           vol ? Role::VOLUME_UP : Role::NEXT};
     for (int i = 0; i < 3; ++i) {
       pads_[i].role = roles[i];
       pads_[i].build(c.parent);
     }
     arrange();
+    ui::marquee(title_, roll_title_);
+    ui::marquee(artist_, roll_second_);
     refresh();
   }
 
@@ -359,54 +406,80 @@ class SonosTile : public tessera::Tile {
  private:
   void arrange() {
     const int lt = ui::line_height(title_face_), la = ui::line_height(artist_face_);
+    const int block_h = lt + ui::px(2) + la;
+    const int body_h = ui::line_height(Font::BODY);
+    const bool want_keys = controls_ != Controls::NONE;
+    const int bar_h = ui::px(4);
+    keys_on_ = bar_on_ = false;
+
     if (cover_only_) {
       art_box_ = {0, 0, w_, h_};
       title_box_ = {pad_, h_ - pad_ - lt, w_ - 2 * pad_, lt};
       artist_box_ = {};
-      note_box_ = {pad_, (h_ - 2 * ui::line_height(Font::BODY)) / 2, w_ - 2 * pad_, 2 * ui::line_height(Font::BODY)};
-      keys_on_ = bar_on_ = false;
+      note_box_ = {pad_, (h_ - 2 * body_h) / 2, w_ - 2 * pad_, 2 * body_h};
       lv_obj_set_style_text_align(title_, LV_TEXT_ALIGN_CENTER, 0);
-    } else {
-      int text_x, text_w, top;
-      if (wide_) {
-        const int d = std::max(ui::mm(8), std::min(h_ - 2 * pad_, w_ * 40 / 100));
-        art_box_ = {pad_, (h_ - d) / 2, d, d};
-        text_x = art_box_.right() + 2 * gap_;
-        text_w = w_ - text_x - pad_;
-        top = pad_;
-      } else {
-        const int d = std::max(ui::mm(8), std::min(w_ - 2 * pad_, h_ * 45 / 100));
-        art_box_ = {(w_ - d) / 2, pad_, d, d};
-        text_x = pad_;
-        text_w = w_ - 2 * pad_;
-        top = art_box_.bottom() + gap_;
-      }
-      title_box_ = {text_x, top, text_w, lt};
-      artist_box_ = {text_x, top + lt + ui::px(2), text_w, la};
-      note_box_ = {text_x, top, text_w, 2 * ui::line_height(Font::BODY)};
+    } else if (wide_) {
+      // The cover at the left, the words in the middle of the tile, the keys at the right.
+      const int d = std::max(ui::mm(8), std::min(h_ - 2 * pad_, w_ * 40 / 100));
+      art_box_ = {pad_, (h_ - d) / 2, d, d};
+      const int tx = art_box_.right() + 2 * gap_;
+      const int tw = std::max(1, w_ - tx - pad_);
+      const int kd_below = std::min(ui::mm(10), (tw - 2 * gap_) / 3);
+      const int kd_side = std::min(ui::mm(10), h_ - 2 * pad_);
+      const int side_row = 3 * kd_side + 2 * gap_;
       lv_obj_set_style_text_align(title_, LV_TEXT_ALIGN_LEFT, 0);
-
-      const int below = artist_box_.bottom() + gap_, bottom = h_ - pad_;
-      const int bar_h = ui::px(4);
-      key_d_ = std::min(ui::mm(10), (text_w - 2 * gap_) / 3);
-      keys_on_ = key_d_ >= ui::mm(7) && bottom - below >= key_d_ + gap_ + bar_h;
-      if (keys_on_) {
-        const int row_w = 3 * key_d_ + 2 * gap_;
-        keys_x_ = text_x + (text_w - row_w) / 2;
-        keys_y_ = bottom - key_d_;
-        bar_box_ = {text_x, keys_y_ - gap_ - bar_h, text_w, bar_h};
-        bar_on_ = true;
+      note_box_ = {tx, (h_ - 2 * body_h) / 2, tw, 2 * body_h};
+      if (want_keys && kd_below >= ui::mm(7) && h_ - 2 * pad_ >= block_h + 2 * gap_ + kd_below + bar_h) {
+        key_d_ = kd_below;
+        title_box_ = {tx, pad_, tw, lt};
+        artist_box_ = {tx, pad_ + lt + ui::px(2), tw, la};
+        keys_x_ = tx + (tw - (3 * key_d_ + 2 * gap_)) / 2;
+        keys_y_ = h_ - pad_ - key_d_;
+        bar_box_ = {tx, keys_y_ - gap_ - bar_h, tw, bar_h};
+        keys_on_ = bar_on_ = true;
+      } else if (want_keys && kd_side >= ui::mm(6) && tw - side_row - gap_ >= ui::mm(30)) {
+        key_d_ = kd_side;
+        const int text_w = tw - side_row - gap_;
+        const int top = (h_ - block_h) / 2;
+        title_box_ = {tx, top, text_w, lt};
+        artist_box_ = {tx, top + lt + ui::px(2), text_w, la};
+        keys_x_ = w_ - pad_ - side_row;
+        keys_y_ = (h_ - key_d_) / 2;
+        keys_on_ = true;
       } else {
-        bar_box_ = {text_x, bottom - bar_h, text_w, bar_h};
-        bar_on_ = bottom - below >= bar_h;
+        const int top = (h_ - block_h) / 2;
+        title_box_ = {tx, top, tw, lt};
+        artist_box_ = {tx, top + lt + ui::px(2), tw, la};
+      }
+    } else {
+      // A narrow tile: the cover on top, the words under it, keys at the foot when there is room.
+      const int d = std::max(ui::mm(8), std::min(w_ - 2 * pad_, h_ * 45 / 100));
+      art_box_ = {(w_ - d) / 2, pad_, d, d};
+      const int tx = pad_, tw = w_ - 2 * pad_;
+      const int top = art_box_.bottom() + gap_;
+      title_box_ = {tx, top, tw, lt};
+      artist_box_ = {tx, top + lt + ui::px(2), tw, la};
+      note_box_ = {tx, top, tw, 2 * body_h};
+      lv_obj_set_style_text_align(title_, LV_TEXT_ALIGN_LEFT, 0);
+      key_d_ = std::min(ui::mm(10), (tw - 2 * gap_) / 3);
+      const int below = artist_box_.bottom() + gap_, bottom = h_ - pad_;
+      if (want_keys && key_d_ >= ui::mm(7) && bottom - below >= key_d_ + gap_ + bar_h) {
+        keys_x_ = tx + (tw - (3 * key_d_ + 2 * gap_)) / 2;
+        keys_y_ = bottom - key_d_;
+        bar_box_ = {tx, keys_y_ - gap_ - bar_h, tw, bar_h};
+        keys_on_ = bar_on_ = true;
+      } else if (bottom - below >= bar_h + gap_) {
+        bar_box_ = {tx, bottom - bar_h, tw, bar_h};
+        bar_on_ = true;
       }
     }
+
     art_.place(art_box_);
-    lv_obj_set_width(title_, title_box_.w);
+    lv_obj_set_width(title_, std::max(1, title_box_.w));
     lv_obj_set_pos(title_, title_box_.x, title_box_.y);
     lv_obj_set_width(artist_, std::max(1, artist_box_.w));
     lv_obj_set_pos(artist_, artist_box_.x, artist_box_.y);
-    lv_obj_set_size(note_, note_box_.w, note_box_.h);
+    lv_obj_set_size(note_, std::max(1, note_box_.w), std::max(1, note_box_.h));
     lv_obj_set_pos(note_, note_box_.x, note_box_.y);
     if (bar_on_) meter_.place(bar_box_);
     if (keys_on_)
@@ -418,7 +491,7 @@ class SonosTile : public tessera::Tile {
     const bool live = note.empty();
     ui::set_text(note_, note);
     ui::set_text(title_, live ? player_.title : "");
-    ui::set_text(artist_, live ? byline(player_, artist_face_) : "");
+    ui::set_text(artist_, live ? second_line(player_, second_, artist_face_) : "");
     reveal(note_, !live);
     reveal(title_, live && !(cover_only_ && cover_shown_));
     reveal(artist_, live && !cover_only_);
@@ -428,12 +501,31 @@ class SonosTile : public tessera::Tile {
     if (bar_shown_) meter_.set(player_.now() / player_.duration);
 
     const bool keys = live && keys_on_;
-    pads_[0].face(glyph::PREVIOUS, theme::BUTTON, theme::INK);
-    pads_[0].show(keys && player_.may(feature::PREVIOUS));
-    pads_[1].face(player_.running() ? glyph::PAUSE : glyph::PLAY, theme::ACCENT, theme::ON_ACCENT);
-    pads_[1].show(keys && player_.may(feature::PAUSE | feature::PLAY));
-    pads_[2].face(glyph::NEXT, theme::BUTTON, theme::INK);
-    pads_[2].show(keys && player_.may(feature::NEXT));
+    const bool vol = player_.has(feature::VOLUME_STEP | feature::VOLUME_SET);
+    for (auto &pad : pads_) {
+      switch (pad.role) {
+        case Role::PREVIOUS:
+          pad.face(glyph::PREVIOUS, theme::BUTTON, theme::INK);
+          pad.show(keys && player_.may(feature::PREVIOUS));
+          break;
+        case Role::NEXT:
+          pad.face(glyph::NEXT, theme::BUTTON, theme::INK);
+          pad.show(keys && player_.may(feature::NEXT));
+          break;
+        case Role::VOLUME_DOWN:
+          pad.face(player_.muted ? glyph::VOLUME_MUTED : glyph::VOLUME_DOWN, theme::BUTTON, theme::INK);
+          pad.show(keys && vol);
+          break;
+        case Role::VOLUME_UP:
+          pad.face(glyph::VOLUME_UP, theme::BUTTON, theme::INK);
+          pad.show(keys && vol);
+          break;
+        default:
+          pad.face(player_.running() ? glyph::PAUSE : glyph::PLAY, theme::ACCENT, theme::ON_ACCENT);
+          pad.show(keys && player_.may(feature::PAUSE | feature::PLAY));
+          break;
+      }
+    }
   }
 
   SonosMediaCard *owner_;
@@ -443,10 +535,11 @@ class SonosTile : public tessera::Tile {
   Pad pads_[3];
   std::string entity_;
   Box art_box_, title_box_, artist_box_, note_box_, bar_box_;
-  int w_ = 0, h_ = 0, slot_ = -1, pad_ = 0, gap_ = 0, key_d_ = 0, keys_x_ = 0, keys_y_ = 0;
+  int w_ = 0, h_ = 0, slot_ = -1, pad_ = 0, gap_ = 0, key_d_ = 0, keys_x_ = 0, keys_y_ = 0, second_ = 0;
+  Controls controls_ = Controls::PLAYBACK;
   Font title_face_ = Font::TITLE, artist_face_ = Font::BODY;
   bool cover_only_ = false, wide_ = false, keys_on_ = false, bar_on_ = false, bar_shown_ = false;
-  bool cover_shown_ = false;
+  bool cover_shown_ = false, roll_title_ = true, roll_second_ = true;
   lv_obj_t *title_ = nullptr, *artist_ = nullptr, *note_ = nullptr;
 };
 
@@ -474,26 +567,27 @@ class FavoritesList : public tessera::Popup {
     first_y_ = head_ + gap_;
     const int n = static_cast<int>(names_.size());
     int room = c.height - first_y_;
-    const bool all_fit = n * row_h_ + (n - 1) * gap_ <= room;
+    const bool all_fit = n * row_h_ <= room;
     if (!all_fit) room -= head_ + gap_;
-    per_page_ = std::max(1, std::min(n, (room + gap_) / (row_h_ + gap_)));
+    per_page_ = std::max(1, std::min(n, room / row_h_));
     pages_ = std::max(1, (n + per_page_ - 1) / per_page_);
     paged_ = !all_fit;
-    nav_y_ = first_y_ + per_page_ * (row_h_ + gap_);
+    nav_y_ = first_y_ + per_page_ * row_h_ + gap_;
     for (int i = 0; i < n; ++i)
       if (names_[i] == active_) page_ = i / per_page_;
 
     for (int i = 0; i < per_page_; ++i) {
       Row r;
-      r.box = ui::block(c.parent, theme::BUTTON);
-      lv_obj_remove_flag(r.box, LV_OBJ_FLAG_CLICKABLE);
-      lv_obj_remove_flag(r.box, LV_OBJ_FLAG_SCROLLABLE);
-      lv_obj_set_style_pad_all(r.box, 0, 0);
-      lv_obj_set_size(r.box, w_, row_h_);
-      lv_obj_set_pos(r.box, 0, first_y_ + i * (row_h_ + gap_));
-      r.text = ui::label(r.box, Font::BODY_LARGE, theme::INK);
+      const int y = first_y_ + i * row_h_;
+      r.text = ui::label(c.parent, Font::BODY_LARGE, theme::INK);
       lv_obj_set_width(r.text, std::max(1, w_ - 2 * inset_));
-      lv_obj_set_pos(r.text, inset_, (row_h_ - ui::line_height(Font::BODY_LARGE)) / 2);
+      lv_obj_set_pos(r.text, inset_, y + (row_h_ - ui::line_height(Font::BODY_LARGE)) / 2);
+      r.line = ui::block(c.parent, theme::TRACK);
+      lv_obj_remove_flag(r.line, LV_OBJ_FLAG_CLICKABLE);
+      lv_obj_remove_flag(r.line, LV_OBJ_FLAG_SCROLLABLE);
+      lv_obj_set_style_pad_all(r.line, 0, 0);
+      lv_obj_set_size(r.line, w_, ui::px(1));
+      lv_obj_set_pos(r.line, 0, y + row_h_ - ui::px(1));
       rows_.push_back(r);
     }
     if (paged_) {
@@ -512,6 +606,7 @@ class FavoritesList : public tessera::Popup {
   void on_theme() override {
     ui::set_color(heading_, theme::INK);
     if (counter_) ui::set_color(counter_, theme::MUTED);
+    for (auto &r : rows_) ui::set_fill(r.line, Tone::NORMAL, theme::TRACK);
     paint();
   }
 
@@ -528,7 +623,7 @@ class FavoritesList : public tessera::Popup {
       }
     }
     for (int i = 0; i < per_page_; ++i) {
-      const int y = first_y_ + i * (row_h_ + gap_);
+      const int y = first_y_ + i * row_h_;
       const int index = page_ * per_page_ + i;
       if (index < static_cast<int>(names_.size()) && p.x >= 0 && p.x < w_ && p.y >= y && p.y < y + row_h_)
         return choose(index);
@@ -537,7 +632,7 @@ class FavoritesList : public tessera::Popup {
 
  private:
   struct Row {
-    lv_obj_t *box = nullptr, *text = nullptr;
+    lv_obj_t *text = nullptr, *line = nullptr;
   };
 
   void paint() {
@@ -545,12 +640,11 @@ class FavoritesList : public tessera::Popup {
     for (int i = 0; i < per_page_; ++i) {
       const int index = page_ * per_page_ + i;
       const bool used = index < n;
-      reveal(rows_[i].box, used);
+      reveal(rows_[i].text, used);
+      reveal(rows_[i].line, used);
       if (!used) continue;
-      const bool current = names_[index] == active_;
-      ui::set_fill(rows_[i].box, Tone::NORMAL, current ? theme::ACCENT : theme::BUTTON);
       ui::set_text(rows_[i].text, names_[index]);
-      ui::set_color(rows_[i].text, current ? theme::ON_ACCENT : theme::INK);
+      ui::set_color(rows_[i].text, names_[index] == active_ ? theme::ACCENT : theme::INK);
     }
     if (paged_) {
       back_.face(glyph::PREVIOUS, theme::BUTTON, theme::INK);
@@ -585,6 +679,10 @@ class FavoritesList : public tessera::Popup {
 };
 
 // ------------------------------------------------------------------------------------------------------- the card
+//
+// Laid out with the same measures as Tessera's own media card: a cover of at most about 200 px, the title and artist,
+// the seek bar with its times, the keys with shuffle and repeat at the ends, and a volume row with the favourites key
+// at its right end. A card lying down puts the cover at the left; a card standing up stacks everything.
 
 class SonosCard : public tessera::Card {
  public:
@@ -594,110 +692,84 @@ class SonosCard : public tessera::Card {
     w_ = c.width;
     h_ = c.height;
     entity_ = c.entity ? c.entity : "";
+    pictures_ = ui::pictures();
 
-    // Everything that is made is made first; the layout below only places it.
+    const bool large = ui::large();
+    key_h_ = ui::px(large ? 52 : 34);
+    play_h_ = ui::px(large ? 64 : 40);
+    side_h_ = ui::px(large ? 32 : 22);
+    key_gap_ = ui::px(large ? 28 : 14);
+    min_gap_ = ui::px(large ? 12 : 8);
+    gap_ = ui::px(large ? 12 : 6);
+    margin_ = ui::px(large ? 24 : 10);
+    max_art_ = ui::px(large ? 200 : 120);
+    bar_h_ = ui::px(large ? 6 : 4);
+    slider_h_ = ui::px(large ? 20 : 12);
+    knob_h_ = slider_h_ + 2 * ui::px(large ? 4 : 3);
+    seek_knob_ = bar_h_ + ui::px(large ? 14 : 10);
+    title_h_ = ui::line_height(Font::TITLE);
+    artist_h_ = ui::line_height(Font::BODY_LARGE);
+    small_h_ = ui::line_height(Font::BODY);
+    time_w_ = std::max(ui::px(large ? 48 : 34), ui::text_width("00:00", Font::BODY) + ui::px(2));
+    reach_ = ::ui::control_max_width();
+    area_h_ = h_ - ui::px(large ? 12 : 6);
+
+    // Everything is made first; the plan below only places it.
     for (int i = 0; i < 8; ++i) {
       pads_[i].role = static_cast<Role>(i);
       pads_[i].build(c.parent);
     }
-    progress_.build(c.parent);
-    volume_.build(c.parent);
+    dot_ = ui::block(c.parent, theme::ACCENT);
+    lv_obj_remove_flag(dot_, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_remove_flag(dot_, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_style_pad_all(dot_, 0, 0);
+    lv_obj_set_style_radius(dot_, LV_RADIUS_CIRCLE, 0);
+    reveal(dot_, false);
+    progress_.build(c.parent, seek_knob_, theme::INK);
+    volume_.build(c.parent, knob_h_, theme::SLIDER_KNOB);
     art_.build(c.parent, entity_);
 
-    const int pad = ui::px(14), gap = ui::px(10);
-    const int key = ui::mm(11), play = ui::mm(14), mini = ui::mm(8), vkey = ui::mm(10);
-    const int bar_h = ui::px(6);
-    title_face_ = w_ >= ui::mm(110) ? Font::HEADLINE : Font::TITLE;
-    const int th = ui::line_height(title_face_), ah = ui::line_height(Font::BODY_LARGE),
-              bh = ui::line_height(Font::BODY);
-    const int times_h = std::max(bh, bar_h);
-    const int col_h = th + ah + gap + times_h + gap + play;
-    const int col_max = ui::mm(100);
-    const bool landscape = w_ > h_ * 5 / 4;
-    vkey_ = vkey;
-    vol_row_y_ = h_ - pad - vkey;
-    const int top = pad, bottom = vol_row_y_ - gap;
+    if (!plan(key_h_) && (wide_ || !pictures_)) plan(side_h_);
 
-    int col_x, col_y, col_w;
-    if (landscape) {
-      const int d = std::max(ui::mm(20), std::min(bottom - top, w_ * 38 / 100));
-      col_w = std::max(1, std::min(w_ - 2 * pad - d - 2 * gap, col_max));
-      const int left = (w_ - (d + 2 * gap + col_w)) / 2;
-      art_box_ = {left, top + std::max(0, (bottom - top - d) / 2), d, d};
-      col_x = art_box_.right() + 2 * gap;
-      col_y = top + std::max(0, (bottom - top - col_h) / 2);
-    } else {
-      col_w = std::min(w_ - 2 * pad, col_max);
-      col_x = (w_ - col_w) / 2;
-      int d = std::min(w_ - 2 * pad, ui::mm(90));
-      d = std::max(ui::mm(14), std::min(d, bottom - top - gap - col_h));
-      art_box_ = {(w_ - d) / 2, top, d, d};
-      col_y = art_box_.bottom() + gap;
-    }
-    title_box_ = {col_x, col_y, col_w, th};
-    artist_box_ = {col_x, col_y + th, col_w, ah};
-    note_box_ = {col_x, col_y, col_w, 2 * bh};
+    if (art_r_.w > 0) art_.place(art_r_);
+    else art_.hide();
+    progress_.place(bar_r_);
+    volume_.place(vbar_r_);
+    auto put = [&](Role role, const Box &b) { pads_[static_cast<int>(role)].move(b.x, b.y, b.w); };
+    put(Role::PREVIOUS, prev_r_);
+    put(Role::PLAY, play_r_);
+    put(Role::NEXT, next_r_);
+    put(Role::SHUFFLE, shuffle_r_);
+    put(Role::REPEAT, repeat_r_);
+    put(Role::VOLUME_DOWN, minus_r_);
+    put(Role::VOLUME_UP, plus_r_);
+    put(Role::FAVORITES, fav_r_);
+    const int dd = ui::px(large ? 5 : 4);
+    lv_obj_set_size(dot_, dd, dd);
+    lv_obj_set_pos(dot_, shuffle_r_.x + shuffle_r_.w / 2 - dd / 2, shuffle_r_.bottom() + ui::px(2));
 
-    const int row_y = artist_box_.bottom() + gap;
-    const int tw = ui::text_width("0:00:00", Font::BODY);
-    times_on_ = col_w - 2 * (tw + gap) >= ui::mm(20);
-    elapsed_box_ = {col_x, row_y, tw, bh};
-    total_box_ = {col_x + col_w - tw, row_y, tw, bh};
-    const int bar_y = row_y + (times_h - bar_h) / 2;
-    bar_box_ = times_on_ ? Box{col_x + tw + gap, bar_y, col_w - 2 * (tw + gap), bar_h}
-                         : Box{col_x, bar_y, col_w, bar_h};
-
-    // The transport row: shuffle and repeat at the ends where there is room for them.
-    const int keys_y = row_y + times_h + gap;
-    const int full = mini + key + play + key + mini + 4 * gap;
-    sides_ = col_w >= full;
-    const int row_w = sides_ ? full : key + play + key + 2 * gap;
-    int x = col_x + (col_w - row_w) / 2;
-    auto put = [&](Role role, int d) {
-      pads_[static_cast<int>(role)].move(x, keys_y + (play - d) / 2, d);
-      x += d + gap;
-    };
-    if (sides_) put(Role::SHUFFLE, mini);
-    put(Role::PREVIOUS, key);
-    put(Role::PLAY, play);
-    put(Role::NEXT, key);
-    if (sides_) put(Role::REPEAT, mini);
-
-    // The volume row on the foot: down, the bar, up, and the favourites key at the right end.
-    const int vol_w = std::min(w_ - 2 * pad, ui::mm(130));
-    const int vx = (w_ - vol_w) / 2;
-    pads_[static_cast<int>(Role::VOLUME_DOWN)].move(vx, vol_row_y_, vkey);
-    pads_[static_cast<int>(Role::VOLUME_UP)].move(vx + vol_w - 2 * vkey - gap, vol_row_y_, vkey);
-    pads_[static_cast<int>(Role::FAVORITES)].move(vx + vol_w - vkey, vol_row_y_, vkey);
-    const int mx = vx + vkey + gap;
-    vol_box_ = {mx, vol_row_y_ + (vkey - bar_h) / 2, std::max(1, vx + vol_w - 2 * vkey - 2 * gap - mx), bar_h};
-
-    art_.place(art_box_);
-    progress_.place(bar_box_);
-    volume_.place(vol_box_);
-
-    const lv_text_align_t align = landscape ? LV_TEXT_ALIGN_LEFT : LV_TEXT_ALIGN_CENTER;
-    title_ = ui::label(c.parent, title_face_, theme::INK);
-    lv_obj_set_width(title_, title_box_.w);
-    lv_obj_set_pos(title_, title_box_.x, title_box_.y);
+    const lv_text_align_t align = wide_ ? LV_TEXT_ALIGN_LEFT : LV_TEXT_ALIGN_CENTER;
+    title_ = ui::label(c.parent, Font::TITLE, theme::INK);
+    lv_obj_set_width(title_, std::max(1, title_r_.w));
+    lv_obj_set_pos(title_, title_r_.x, title_r_.y);
     lv_obj_set_style_text_align(title_, align, 0);
     ui::marquee(title_);
     artist_ = ui::label(c.parent, Font::BODY_LARGE, theme::INK_SOFT);
-    lv_obj_set_width(artist_, artist_box_.w);
-    lv_obj_set_pos(artist_, artist_box_.x, artist_box_.y);
+    lv_obj_set_width(artist_, std::max(1, artist_r_.w));
+    lv_obj_set_pos(artist_, artist_r_.x, artist_r_.y);
     lv_obj_set_style_text_align(artist_, align, 0);
     ui::marquee(artist_);
     note_ = ui::text(c.parent, Font::BODY, theme::MUTED);
-    lv_obj_set_size(note_, note_box_.w, note_box_.h);
-    lv_obj_set_pos(note_, note_box_.x, note_box_.y);
+    lv_obj_set_size(note_, std::max(1, title_r_.w), 2 * small_h_);
+    lv_obj_set_pos(note_, title_r_.x, title_r_.y);
     lv_obj_set_style_text_align(note_, LV_TEXT_ALIGN_CENTER, 0);
 
     elapsed_ = ui::label(c.parent, Font::BODY, theme::MUTED);
-    lv_obj_set_width(elapsed_, tw);
-    lv_obj_set_pos(elapsed_, elapsed_box_.x, elapsed_box_.y);
+    lv_obj_set_width(elapsed_, std::max(1, elapsed_r_.w));
+    lv_obj_set_pos(elapsed_, elapsed_r_.x, elapsed_r_.y);
     total_ = ui::label(c.parent, Font::BODY, theme::MUTED);
-    lv_obj_set_width(total_, tw);
-    lv_obj_set_pos(total_, total_box_.x, total_box_.y);
+    lv_obj_set_width(total_, std::max(1, total_r_.w));
+    lv_obj_set_pos(total_, total_r_.x, total_r_.y);
     lv_obj_set_style_text_align(total_, LV_TEXT_ALIGN_RIGHT, 0);
     reveal(elapsed_, false);
     reveal(total_, false);
@@ -724,6 +796,7 @@ class SonosCard : public tessera::Card {
     ui::set_color(note_, theme::MUTED);
     ui::set_color(elapsed_, theme::MUTED);
     ui::set_color(total_, theme::MUTED);
+    ui::set_fill(dot_, Tone::NORMAL, theme::ACCENT);
     progress_.restyle();
     volume_.restyle();
     refresh();
@@ -737,24 +810,131 @@ class SonosCard : public tessera::Card {
       return perform(entity_, player_, pad.role);
     }
     const int slop = ui::mm(4);
-    if (progress_shown_ && p.x >= bar_box_.x && p.x <= bar_box_.right() && p.y >= bar_box_.y - slop &&
-        p.y <= bar_box_.bottom() + slop)
-      return seek((p.x - bar_box_.x) / static_cast<float>(std::max(1, bar_box_.w)));
-    if (volume_shown_ && p.x >= vol_box_.x && p.x <= vol_box_.right() && p.y >= vol_row_y_ - slop &&
+    if (progress_shown_ && !stream_ && p.x >= bar_r_.x && p.x <= bar_r_.right() && p.y >= bar_r_.y - slop &&
+        p.y <= bar_r_.bottom() + slop)
+      return seek((p.x - bar_r_.x) / static_cast<float>(std::max(1, bar_r_.w)));
+    if (volume_shown_ && p.x >= vbar_r_.x && p.x <= vbar_r_.right() && p.y >= vol_row_y_ - slop &&
         p.y <= vol_row_y_ + vkey_ + slop)
-      return set_volume((p.x - vol_box_.x) / static_cast<float>(std::max(1, vol_box_.w)));
+      return set_volume((p.x - vbar_r_.x) / static_cast<float>(std::max(1, vbar_r_.w)));
   }
 
  private:
+  // The bar's row: elapsed time, bar, total time on one small line.
+  int bar_row(int x, int w, int y, bool with_times) {
+    const int tw = with_times && w >= 4 * time_w_ ? time_w_ : 0;
+    times_on_ = tw > 0;
+    const int row_h = times_on_ ? small_h_ : bar_h_;
+    elapsed_r_ = {x, y, tw, small_h_};
+    total_r_ = {x + w - tw, y, tw, small_h_};
+    const int side = tw ? tw + gap_ / 2 + seek_knob_ / 2 : 0;
+    bar_r_ = {x + side, y + (row_h - bar_h_) / 2, std::max(1, w - 2 * side), bar_h_};
+    return row_h;
+  }
+
+  // The keys: previous, play, next, with shuffle and repeat at the ends where the row has room for them.
+  void key_row(int x, int w, int y) {
+    const int with_sides = 2 * key_h_ + play_h_ + 2 * key_gap_ + 2 * (side_h_ + key_gap_);
+    sides_ = w >= with_sides;
+    const int inner = sides_ ? w - 2 * (side_h_ + key_gap_) : w;
+    const int gap = std::max(min_gap_, std::min(key_gap_, (inner - 2 * key_h_ - play_h_) / 2));
+    const int rw = 2 * key_h_ + play_h_ + 2 * gap, rx = x + (w - rw) / 2;
+    prev_r_ = {rx, y + (play_h_ - key_h_) / 2, key_h_, key_h_};
+    play_r_ = {rx + key_h_ + gap, y, play_h_, play_h_};
+    next_r_ = {play_r_.right() + gap, prev_r_.y, key_h_, key_h_};
+    shuffle_r_ = {prev_r_.x - key_gap_ - side_h_, play_r_.y + play_h_ / 2 - side_h_ / 2, side_h_, side_h_};
+    repeat_r_ = {next_r_.right() + key_gap_, shuffle_r_.y, side_h_, side_h_};
+  }
+
+  // Works out where everything goes for a volume row `vh` tall; says whether the artist line fits.
+  bool plan(int vh) {
+    const int g = gap_;
+    const int row_w = std::min(w_ - 2 * margin_, reach_), row_x = (w_ - row_w) / 2, row_y = area_h_ - vh;
+    vol_row_y_ = row_y;
+    vkey_ = vh;
+    int right = row_x + row_w - vh;
+    fav_r_ = {right, row_y, vh, vh};
+    right -= g;
+    minus_r_ = {row_x, row_y, vh, vh};
+    plus_r_ = {right - vh, row_y, vh, vh};
+    const int reach_knob = g + knob_h_ / 2, sx = minus_r_.right() + reach_knob;
+    vbar_r_ = {sx, row_y + (vh - slider_h_) / 2, std::max(1, plus_r_.x - reach_knob - sx), slider_h_};
+
+    const int above = area_h_ - vh - g;
+    const int cap = std::min(320, std::max(max_art_, std::min(w_ / 3, above / 2)));
+    const int stack_min = max_art_ + title_h_ + artist_h_ + 3 * g + small_h_ + play_h_;
+    wide_ = pictures_ && w_ * 4 > area_h_ * 5 && !(w_ > reach_ && above >= stack_min);
+    show_artist_ = true;
+    art_r_ = {};
+    artist_r_ = {};
+
+    if (!pictures_) {
+      // No pictures on this board: the words, the bar and the keys stand together in the middle.
+      const int text_w = std::min(w_ - 2 * margin_, reach_), text_x = (w_ - text_w) / 2;
+      int stack = title_h_ + artist_h_ + g + small_h_ + g + play_h_;
+      show_artist_ = stack <= above;
+      if (!show_artist_) stack -= artist_h_;
+      const bool with_times = stack <= above;
+      if (!with_times) stack -= small_h_ - bar_h_;
+      int y = std::max(0, (above - stack) / 2);
+      title_r_ = {text_x, y, text_w, title_h_};
+      y += title_h_;
+      if (show_artist_) {
+        artist_r_ = {text_x, y, text_w, artist_h_};
+        y += artist_h_;
+      }
+      y += g;
+      y += bar_row(text_x, text_w, y, with_times);
+      key_row(0, w_, y + g);
+    } else if (!wide_) {
+      // Standing up: the cover on top, then the words, the bar and the keys, all centred.
+      const int keys_y = above - play_h_;
+      const int stack = title_h_ + artist_h_ + g + small_h_ + g;
+      const int art = std::max(32, std::min(cap, keys_y - g - stack - g));
+      const int text_w = std::min(w_ - 2 * margin_, reach_), text_x = (w_ - text_w) / 2;
+      const int stack_y = keys_y - g - stack;
+      art_r_ = {(w_ - art) / 2, std::max(0, (stack_y - g - art) / 2), art, art};
+      title_r_ = {text_x, stack_y, text_w, title_h_};
+      artist_r_ = {text_x, title_r_.bottom(), text_w, artist_h_};
+      bar_row(text_x, text_w, artist_r_.bottom() + g, true);
+      key_row(0, w_, keys_y);
+    } else {
+      // Lying down: the cover at the left, a column of words, bar and keys beside it; together in the middle.
+      const int row_min = 2 * key_h_ + play_h_ + 2 * min_gap_;
+      const int art = std::max(32, std::min({cap, above, w_ - 2 * margin_ - 2 * g - row_min}));
+      const int h = g / 2;
+      int column = title_h_ + artist_h_ + h + small_h_ + h + play_h_;
+      show_artist_ = column <= above;
+      if (!show_artist_) column -= artist_h_;
+      const bool with_times = column <= above;
+      if (!with_times) column -= small_h_ - bar_h_;
+      const int w = std::max(1, std::min(w_ - 2 * margin_ - 2 * g - art, reach_));
+      art_r_ = {std::max(margin_, (w_ - art - 2 * g - w) / 2), std::max(0, (above - art) / 2), art, art};
+      const int x = art_r_.right() + 2 * g;
+      int y = std::max(0, std::min(art_r_.y + (art - column) / 2, std::max(0, above - column)));
+      title_r_ = {x, y, w, title_h_};
+      y += title_h_;
+      if (show_artist_) {
+        artist_r_ = {x, y, w, artist_h_};
+        y += artist_h_;
+      }
+      y += h;
+      y += bar_row(x, w, y, with_times);
+      key_row(x, w, y + h);
+    }
+    return show_artist_;
+  }
+
   void refresh() {
     const std::string note = idle_note(owner_, entity_, player_);
     live_ = note.empty();
+    std::string line = live_ && show_artist_ ? byline(player_, Font::BODY_LARGE) : "";
+    if (line == player_.title) line.clear();
     ui::set_text(note_, note);
     ui::set_text(title_, live_ ? player_.title : "");
-    ui::set_text(artist_, live_ ? byline(player_, Font::BODY_LARGE) : "");
+    ui::set_text(artist_, line);
     reveal(note_, !live_);
     reveal(title_, live_ && !player_.title.empty());
-    reveal(artist_, live_);
+    reveal(artist_, !line.empty());
 
     const bool volume_known = live_ && player_.volume >= 0 && player_.has(feature::VOLUME_STEP | feature::VOLUME_SET);
     auto pad = [&](Role r) -> Pad & { return pads_[static_cast<int>(r)]; };
@@ -766,6 +946,7 @@ class SonosCard : public tessera::Card {
     pad(Role::NEXT).show(live_ && player_.may(feature::NEXT));
     pad(Role::SHUFFLE).face(glyph::SHUFFLE, theme::BUTTON, player_.shuffle == 1 ? theme::ACCENT : theme::MUTED, true);
     pad(Role::SHUFFLE).show(live_ && sides_ && player_.shuffle >= 0 && player_.has(feature::SHUFFLE_SET));
+    reveal(dot_, pad(Role::SHUFFLE).on && player_.shuffle == 1);
     const bool repeating = !player_.repeat.empty() && player_.repeat != "off";
     pad(Role::REPEAT).face(player_.repeat == "one" ? glyph::REPEAT_ONCE : glyph::REPEAT, theme::BUTTON,
                            repeating ? theme::ACCENT : theme::MUTED, true);
@@ -783,8 +964,11 @@ class SonosCard : public tessera::Card {
       volume_.set(player_.volume);
       volume_.tone(player_.muted ? Tone::BUSY : Tone::NORMAL);
     }
-    progress_shown_ = live_ && player_.duration > 0;
-    progress_.show(progress_shown_);
+
+    // A track without a length is a stream (radio): an empty bar and "Live" where the time stands.
+    stream_ = live_ && player_.has_track() && player_.duration <= 0;
+    progress_shown_ = live_ && (player_.duration > 0 || stream_);
+    progress_.show(progress_shown_, !stream_);
     reveal(elapsed_, progress_shown_ && times_on_);
     reveal(total_, progress_shown_ && times_on_);
     paint_progress();
@@ -794,6 +978,15 @@ class SonosCard : public tessera::Card {
 
   void paint_progress() {
     if (!progress_shown_) return;
+    if (stream_) {
+      progress_.set(0.0f);
+      if (times_on_) {
+        const char *word = owner_->text("live");
+        ui::set_text(elapsed_, word[0] ? word : "Live");
+        ui::set_text(total_, "");
+      }
+      return;
+    }
     const float pos = position();
     progress_.set(player_.duration > 0 ? pos / player_.duration : 0.0f);
     if (times_on_) {
@@ -834,12 +1027,16 @@ class SonosCard : public tessera::Card {
   Art art_;
   Meter progress_, volume_;
   Pad pads_[8];
+  lv_obj_t *dot_ = nullptr;
   std::string entity_;
-  Box art_box_, title_box_, artist_box_, note_box_, bar_box_, elapsed_box_, total_box_, vol_box_;
-  int w_ = 0, h_ = 0, vol_row_y_ = 0, vkey_ = 0;
-  Font title_face_ = Font::TITLE;
-  bool sides_ = false, times_on_ = true, live_ = false, progress_shown_ = false, volume_shown_ = false;
-  bool seeking_ = false;
+  Box art_r_, title_r_, artist_r_, bar_r_, elapsed_r_, total_r_;
+  Box prev_r_, play_r_, next_r_, shuffle_r_, repeat_r_, minus_r_, plus_r_, fav_r_, vbar_r_;
+  int w_ = 0, h_ = 0, area_h_ = 0, vol_row_y_ = 0, vkey_ = 0, reach_ = 0;
+  int key_h_ = 0, play_h_ = 0, side_h_ = 0, key_gap_ = 0, min_gap_ = 0, gap_ = 0, margin_ = 0, max_art_ = 0;
+  int bar_h_ = 0, slider_h_ = 0, knob_h_ = 0, seek_knob_ = 0, time_w_ = 0;
+  int title_h_ = 0, artist_h_ = 0, small_h_ = 0;
+  bool pictures_ = false, wide_ = false, sides_ = false, times_on_ = true, show_artist_ = true;
+  bool live_ = false, stream_ = false, progress_shown_ = false, volume_shown_ = false, seeking_ = false;
   float seek_to_ = 0;
   uint32_t seek_until_ = 0;
   lv_obj_t *title_ = nullptr, *artist_ = nullptr, *note_ = nullptr, *elapsed_ = nullptr, *total_ = nullptr;

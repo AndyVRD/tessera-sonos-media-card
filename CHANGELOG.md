@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.2.0
+
+- Tile: the keys stand beside the words on a low tile, with the words centred next to the cover; on a taller tile they
+  stand under the words with the bar.
+- Card: laid out with the same measures as Tessera's own media card (smaller, centred cover), a volume bar with a knob,
+  a knob on the seek bar, a dot under shuffle when it is on, and "Live" for a radio stream.
+- Favourites list without the coloured rows: separators, and the active favourite in the accent colour.
+- Editor options on the tile: direct controls (previous/play/next, volume down/play/volume up, none), second line,
+  and rolling of a long title and second line.
+
 ## 0.1.0
 
 First release.
