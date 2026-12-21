@@ -37,7 +37,7 @@ tiles:
     domains: [media_player]
     attributes: [media_title, media_artist, media_album_name, media_position, media_duration,
                  media_position_updated_at, volume_level, is_volume_muted, supported_features,
-                 shuffle, repeat, source, source_list]
+                 shuffle, repeat, source, source_list, entity_picture]
     example: tile_example
     preview: { title: "{name}", value: "{media_title}" }
     options:

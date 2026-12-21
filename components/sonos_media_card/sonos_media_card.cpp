@@ -32,6 +32,7 @@ constexpr uint32_t SPEAKER = 0xF04C3, PLAY = 0xF040A, PAUSE = 0xF03E4, NEXT = 0x
 
 constexpr size_t MAX_FAVORITES = 40;
 constexpr uint32_t SEEK_HOLD_MS = 6000;
+constexpr uint32_t COVER_RETRY_MS = 1500;
 // The blue of the picture's place: the same card colour the waste plugin uses.
 constexpr tessera::CardColor CELL_BLUE = tessera::CardColor::BLUE;
 
@@ -73,7 +74,7 @@ static const char *following_repeat(const std::string &mode) {
 // ---------------------------------------------------------------------------------------------- the player's state
 
 struct Player {
-  std::string name, state, title, artist, album, source, repeat;
+  std::string name, state, title, artist, album, source, repeat, picture;
   std::vector<std::string> favorites;
   float position = 0, duration = 0, volume = -1;
   uint32_t position_at = 0, features = 0;
@@ -91,6 +92,7 @@ struct Player {
     album = a["media_album_name"] | "";
     source = a["source"] | "";
     repeat = a["repeat"] | "";
+    picture = a["entity_picture"] | "";
     JsonArrayConst list = a["source_list"].as<JsonArrayConst>();
     if (!list.isNull()) {
       favorites.clear();
@@ -114,8 +116,8 @@ struct Player {
   bool has(uint32_t bits) const { return (features & bits) != 0; }
   bool may(uint32_t bits) const { return features == 0 || has(bits); }
 
-  // What decides whether the cover has to be asked for again.
-  std::string cover_key() const { return title + "\x1f" + artist + "\x1f" + source; }
+  // What decides whether the cover has to be asked for again: the picture's own address changes with every new cover.
+  std::string cover_key() const { return picture + "\x1f" + title + "\x1f" + artist + "\x1f" + source; }
 
   float now() const {
     if (!running() || duration <= 0 || position_at == 0) return position;
@@ -324,7 +326,8 @@ struct Meter {
 struct Art {
   lv_obj_t *block = nullptr, *mark = nullptr, *picture = nullptr;
   std::string last_key;
-  bool seen = false;
+  bool seen = false, pending = false;
+  uint32_t due = 0;
 
   void build(lv_obj_t *parent, const std::string &entity) {
     block = ui::block(parent, theme::TRACK);
@@ -349,12 +352,22 @@ struct Art {
     lv_obj_set_style_text_color(mark, blue, 0);
   }
 
-  // A new title, artist or source: the same address is not asked for again by itself, so give it up and take it again.
+  // A new cover (a new station, track or picture): the same address is not asked for again by itself, so the place is
+  // emptied now and the address is set again a moment later, once Home Assistant has the new picture.
   void follow(const std::string &entity, const std::string &key) {
     if (!picture || entity.empty() || key == last_key) return;
+    const bool first = !seen;
     seen = true;
     last_key = key;
+    if (first) return;
     ui::set_picture(picture, "");
+    pending = true;
+    due = esphome::millis() + COVER_RETRY_MS;
+  }
+
+  void tick(const std::string &entity) {
+    if (!pending || !picture || static_cast<int32_t>(esphome::millis() - due) < 0) return;
+    pending = false;
     ui::set_picture(picture, "cover:" + entity, tessera::Fit::COVER);
   }
 
@@ -466,7 +479,9 @@ static bool cover_ground(lv_obj_t *place, lv_color_t &out) {
   for (int i = 0; i < 64; ++i)
     if (count[i] >= 8 && (best < 0 || count[i] > count[best])) best = i;
   if (best < 0) return false;
-  int r = sr[best] / count[best], g = sg[best] / count[best], b = sb[best] / count[best];
+  int r = static_cast<int>(sr[best] / count[best]);
+  int g = static_cast<int>(sg[best] / count[best]);
+  int b = static_cast<int>(sb[best] / count[best]);
   // Muted and darker: pull the colour towards its grey, then take 70 % of it.
   const int lum = (r * 3 + g * 6 + b) / 10;
   r = (r * 60 + lum * 40) / 100 * 70 / 100;
@@ -481,27 +496,18 @@ static bool cover_ground(lv_obj_t *place, lv_color_t &out) {
 #endif
 }
 
-// A block behind everything in the card that takes the cover's colour over the whole glass: the room's sides and foot
-// and the strip under the top bar. It is a little see-through, so the screen shows through as on Tessera's own card.
+// A block behind everything in the card's room that takes the cover's colour; a little see-through. Dark look only.
 struct Ground {
   lv_obj_t *block = nullptr;
 
-  void build(lv_obj_t *parent, int, int h) {
+  void build(lv_obj_t *parent, int w, int h) {
     block = ui::block(parent, theme::TRACK);
     lv_obj_remove_flag(block, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_remove_flag(block, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_set_style_pad_all(block, 0, 0);
     lv_obj_set_style_radius(block, 0, 0);
-    // Let it reach past the room, to the edges of the glass.
-    lv_obj_add_flag(parent, LV_OBJ_FLAG_OVERFLOW_VISIBLE);
-    lv_obj_update_layout(parent);
-    lv_area_t room;
-    lv_obj_get_content_coords(parent, &room);
-    lv_obj_t *glass = lv_obj_get_screen(parent);
-    const int sw = lv_obj_get_width(glass), sh = lv_obj_get_height(glass);
-    const int gap = ui::px(6);
-    lv_obj_set_pos(block, -room.x1, -gap);
-    lv_obj_set_size(block, sw, std::max(h, sh - room.y1 + gap));
+    lv_obj_set_size(block, w, h);
+    lv_obj_set_pos(block, 0, 0);
     clear();
   }
 
@@ -573,6 +579,7 @@ class SonosTile : public tessera::Tile {
   }
 
   void on_tick(uint32_t) override {
+    art_.tick(entity_);
     if (bar_shown_ && player_.duration > 0) meter_.set(player_.now() / player_.duration);
   }
 
@@ -585,9 +592,10 @@ class SonosTile : public tessera::Tile {
     refresh();
   }
 
-  void on_picture(lv_obj_t *place, tessera::PictureState) override {
+  void on_picture(lv_obj_t *place, tessera::PictureState state) override {
     if (place != art_.picture) return;
-    ground_.clear();
+    cover_shown_ = state == tessera::PictureState::SHOWN;
+    refresh();
   }
 
   void on_tap() override {
@@ -1030,6 +1038,7 @@ class SonosCard : public tessera::Card {
   }
 
   void on_tick(uint32_t) override {
+    art_.tick(entity_);
     if (seeking_ && esphome::millis() >= seek_until_) seeking_ = false;
     paint_progress();
   }
@@ -1048,9 +1057,11 @@ class SonosCard : public tessera::Card {
   }
 
   // The cover is on its place: the ground takes its main colour, or keeps its own when that cannot be read.
-  void on_picture(lv_obj_t *place, tessera::PictureState) override {
+  void on_picture(lv_obj_t *place, tessera::PictureState state) override {
     if (place != art_.picture) return;
-    ground_.clear();
+    lv_color_t colour;
+    if (state == tessera::PictureState::SHOWN && cover_ground(place, colour)) ground_.set(colour);
+    else ground_.clear();
   }
 
   void on_tap() override {

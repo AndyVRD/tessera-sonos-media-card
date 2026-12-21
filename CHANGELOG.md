@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.4.2
+
+- Fix: the tile's cover refreshes when a new station or track is chosen (it now follows the player's entity_picture).
+- Card: the coloured ground is back to the card's own room; it stays muted and a little see-through.
+
 ## 0.4.1
 
 - Card: the ground follows the cover's colour in a muted, darker tone and is a little see-through, like Tessera's own
