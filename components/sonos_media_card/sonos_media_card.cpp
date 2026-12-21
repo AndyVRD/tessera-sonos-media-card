@@ -352,10 +352,8 @@ struct Art {
   // A new title, artist or source: the same address is not asked for again by itself, so give it up and take it again.
   void follow(const std::string &entity, const std::string &key) {
     if (!picture || entity.empty() || key == last_key) return;
-    const bool first = !seen;
     seen = true;
     last_key = key;
-    if (first) return;
     ui::set_picture(picture, "");
     ui::set_picture(picture, "cover:" + entity, tessera::Fit::COVER);
   }
@@ -382,139 +380,10 @@ struct Art {
 
 // ----------------------------------------------------------------------------------- the colour of the card's ground
 
-// The main colour of the picture a place shows, muted and darkened like Tessera's own media card: read from the picture
-// the screen holds, best effort. False when the picture cannot be read (another widget, another pixel format): the card
-// then keeps its own ground.
-static bool cover_ground(lv_obj_t *place, lv_color_t &out) {
-#if LV_USE_IMAGE
-  if (!place) return false;
-  const lv_image_dsc_t *dsc = nullptr;
-  auto probe = [&](lv_obj_t *o) {
-    if (dsc || !o || !lv_obj_has_class(o, &lv_image_class)) return;
-    const void *src = lv_image_get_src(o);
-    if (src && lv_image_src_get_type(src) == LV_IMAGE_SRC_VARIABLE) dsc = static_cast<const lv_image_dsc_t *>(src);
-  };
-  probe(place);
-  for (uint32_t i = 0; !dsc && i < lv_obj_get_child_count(place); ++i) probe(lv_obj_get_child(place, i));
-  if (!dsc || !dsc->data) return false;
-
-  const int w = dsc->header.w, h = dsc->header.h;
-  if (w < 4 || h < 4) return false;
-  const uint8_t *data = dsc->data;
-  const lv_color_format_t cf = static_cast<lv_color_format_t>(dsc->header.cf);
-  int bytes = 0;
-  switch (cf) {
-    case LV_COLOR_FORMAT_RGB565: bytes = 2; break;
-    case LV_COLOR_FORMAT_RGB888: bytes = 3; break;
-    case LV_COLOR_FORMAT_XRGB8888:
-    case LV_COLOR_FORMAT_ARGB8888: bytes = 4; break;
-    case LV_COLOR_FORMAT_I8: bytes = 1; break;
-    default: return false;
-  }
-  const int stride = dsc->header.stride ? static_cast<int>(dsc->header.stride) : w * bytes;
-
-  auto pixel = [&](int px, int py, int &r, int &g, int &b) -> bool {
-    const uint8_t *row = data + (cf == LV_COLOR_FORMAT_I8 ? 1024 : 0) + py * stride;
-    switch (cf) {
-      case LV_COLOR_FORMAT_RGB565: {
-        uint16_t v;
-        std::memcpy(&v, row + px * 2, 2);
-        r = ((v >> 11) & 31) * 255 / 31;
-        g = ((v >> 5) & 63) * 255 / 63;
-        b = (v & 31) * 255 / 31;
-        return true;
-      }
-      case LV_COLOR_FORMAT_RGB888: {
-        const uint8_t *p = row + px * 3;
-        b = p[0];
-        g = p[1];
-        r = p[2];
-        return true;
-      }
-      case LV_COLOR_FORMAT_XRGB8888:
-      case LV_COLOR_FORMAT_ARGB8888: {
-        const uint8_t *p = row + px * 4;
-        b = p[0];
-        g = p[1];
-        r = p[2];
-        return cf == LV_COLOR_FORMAT_XRGB8888 || p[3] >= 128;
-      }
-      default: {
-        const uint8_t *e = data + row[px] * 4;
-        b = e[0];
-        g = e[1];
-        r = e[2];
-        return true;
-      }
-    }
-  };
-
-  uint32_t count[64] = {}, sr[64] = {}, sg[64] = {}, sb[64] = {};
-  const int step_x = std::max(1, w / 20), step_y = std::max(1, h / 20);
-  for (int py = 0; py < h; py += step_y) {
-    for (int px = 0; px < w; px += step_x) {
-      int r, g, b;
-      if (!pixel(px, py, r, g, b)) continue;
-      const int hi = std::max(r, std::max(g, b)), lo = std::min(r, std::min(g, b));
-      if (hi < 40 || lo > 215) continue;  // nearly black or nearly white says nothing of the cover's colour
-      const int bin = (r >> 6) * 16 + (g >> 6) * 4 + (b >> 6);
-      ++count[bin];
-      sr[bin] += r;
-      sg[bin] += g;
-      sb[bin] += b;
-    }
-  }
-  int best = -1;
-  for (int i = 0; i < 64; ++i)
-    if (count[i] >= 8 && (best < 0 || count[i] > count[best])) best = i;
-  if (best < 0) return false;
-  int r = sr[best] / count[best], g = sg[best] / count[best], b = sb[best] / count[best];
-  // Muted and darker: pull the colour towards its grey, then take 70 % of it.
-  const int lum = (r * 3 + g * 6 + b) / 10;
-  r = (r * 60 + lum * 40) / 100 * 70 / 100;
-  g = (g * 60 + lum * 40) / 100 * 70 / 100;
-  b = (b * 60 + lum * 40) / 100 * 70 / 100;
-  out = lv_color_make(r, g, b);
-  return true;
-#else
-  (void) place;
-  (void) out;
-  return false;
-#endif
-}
-
-// A block behind everything in the card that takes the cover's colour over the whole glass: the room's sides and foot
-// and the strip under the top bar. It is a little see-through, so the screen shows through as on Tessera's own card.
 struct Ground {
-  lv_obj_t *block = nullptr;
-
-  void build(lv_obj_t *parent, int, int h) {
-    block = ui::block(parent, theme::TRACK);
-    lv_obj_remove_flag(block, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_remove_flag(block, LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_set_style_pad_all(block, 0, 0);
-    lv_obj_set_style_radius(block, 0, 0);
-    // Let it reach past the room, to the edges of the glass.
-    lv_obj_add_flag(parent, LV_OBJ_FLAG_OVERFLOW_VISIBLE);
-    lv_obj_update_layout(parent);
-    lv_area_t room;
-    lv_obj_get_content_coords(parent, &room);
-    lv_obj_t *glass = lv_obj_get_screen(parent);
-    const int sw = lv_obj_get_width(glass), sh = lv_obj_get_height(glass);
-    const int gap = ui::px(6);
-    lv_obj_set_pos(block, -room.x1, -gap);
-    const int ground_h = std::max<int>(h, static_cast<int>(sh - room.y1 + gap));
-    lv_obj_set_size(block, sw, ground_h);
-    clear();
-  }
-
-  void set(lv_color_t c) {
-    if (lv_color_brightness(ui::color(theme::PAGE)) > 140) return clear();
-    lv_obj_set_style_bg_color(block, c, 0);
-    lv_obj_set_style_bg_opa(block, LV_OPA_80, 0);
-  }
-
-  void clear() { lv_obj_set_style_bg_opa(block, LV_OPA_TRANSP, 0); }
+  void build(lv_obj_t *, int, int) {}
+  void set(lv_color_t) {}
+  void clear() {}
 };
 
 // ------------------------------------------------------------------------------------------------------- the tile
@@ -588,10 +457,9 @@ class SonosTile : public tessera::Tile {
     refresh();
   }
 
-  void on_picture(lv_obj_t *place, tessera::PictureState state) override {
+  void on_picture(lv_obj_t *place, tessera::PictureState) override {
     if (place != art_.picture) return;
-    cover_shown_ = state == tessera::PictureState::SHOWN;
-    refresh();
+    ground_.clear();
   }
 
   void on_tap() override {
