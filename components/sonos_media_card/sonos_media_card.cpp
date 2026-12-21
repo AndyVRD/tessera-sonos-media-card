@@ -920,11 +920,9 @@ class SonosCard : public tessera::Card {
   }
 
   // The cover is on its place: the ground takes its main colour, or keeps its own when that cannot be read.
-  void on_picture(lv_obj_t *place, tessera::PictureState state) override {
+  void on_picture(lv_obj_t *place, tessera::PictureState) override {
     if (place != art_.picture) return;
-    lv_color_t colour;
-    if (state == tessera::PictureState::SHOWN && cover_ground(place, colour)) ground_.set(colour);
-    else ground_.clear();
+    ground_.clear();
   }
 
   void on_tap() override {
