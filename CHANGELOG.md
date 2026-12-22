@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.4.3
+
+- Card: the coloured ground that followed the cover is removed; the card keeps Tessera's own ground.
+
 ## 0.4.2
 
 - Fix: the tile's cover refreshes when a new station or track is chosen (it now follows the player's entity_picture).
